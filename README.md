@@ -68,7 +68,7 @@ You also need [uv](https://docs.astral.sh/uv/). The first time it downloads a fe
 uv run --project generator generator/route.py create data/rides/my-ride.fit --name "My ride"
 ```
 
-The `.route` file appears in `data/routes/`. Bring it into the app with the **+** button. Optionally, [give the houses their real colors](docs/facades.md).
+The `.route` file appears in `data/routes/`. Bring it into the app with the **+** button. Optionally, [give the houses their real colors](docs/facades.md). You can also run the generator in the cloud with [Google Colab](docs/colab.md).
 
 **On an iPad** you need a Mac with Xcode. Copy `app/ios/App/local.example.xcconfig` to `local.xcconfig`, fill in your team and device, and run:
 
