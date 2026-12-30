@@ -3,6 +3,7 @@
 Terrain, orthophoto and LiDAR map: IGN/CNIG (CC BY 4.0). Streets, railways, rivers and houses: OpenStreetMap (ODbL).
 """
 
+import concurrent.futures
 import hashlib
 import io
 import json
@@ -177,7 +178,7 @@ def _session():
 
         s = requests.Session()
         s.headers.update({"User-Agent": USER_AGENT})
-        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
         s.mount("https://", adapter)
         s.mount("http://", adapter)
         _SESSION = s
@@ -237,11 +238,8 @@ def _request(url, params, data):
     )
 
 
-def _download_cached(url, params=None, data=None, extension="bin", valid=lambda b: True, delay: float = 0.0) -> tuple[bytes, bool]:
-    f = CACHE / f"{_cache_key(url, params, data)}.{extension}"
-    if f.exists():
-        return f.read_bytes(), True
-    _pace(delay)
+def _fetch_bytes(url, params=None, data=None, valid=lambda b: True) -> bytes:
+    """Fetch into memory without writing individual tiles to data/cache/."""
     r = _request(url, params, data)
     headers = getattr(r, "headers", None)
     if r.status_code != 200:
@@ -253,11 +251,20 @@ def _download_cached(url, params=None, data=None, extension="bin", valid=lambda 
         raise RuntimeError(f"Service ExceptionReport: {r.content[:160]!r}")
     if not valid(r.content):
         raise RuntimeError(f"Invalid or incomplete response ({len(r.content)} bytes)")
+    return r.content
+
+
+def _download_cached(url, params=None, data=None, extension="bin", valid=lambda b: True, delay: float = 0.0) -> tuple[bytes, bool]:
+    f = CACHE / f"{_cache_key(url, params, data)}.{extension}"
+    if f.exists():
+        return f.read_bytes(), True
+    _pace(delay)
+    content = _fetch_bytes(url, params, data, valid=valid)
     CACHE.mkdir(parents=True, exist_ok=True)
     t = f.with_suffix(".part")
-    t.write_bytes(r.content)
+    t.write_bytes(content)
     t.rename(f)  # a partial download is never left in the cache
-    return r.content, False
+    return content, False
 
 
 def download(url, params=None, data=None, extension="bin", valid=lambda b: True):
@@ -524,17 +531,49 @@ def _parse_wmts_matrix_set(xml_bytes: bytes, tms_id: str = PNOA_WMTS_TMS) -> lis
 
 
 def _select_wmts_matrix(matrices: list[dict], meters: float) -> dict:
-    # Prefer the coarsest level that is still at least as detailed as requested (15% tolerance).
-    detailed = [m for m in matrices if m["res"] <= meters * 1.15]
-    return detailed[0] if detailed else matrices[-1]
+    # Prefer the level closest to `meters` in log-space within 1.35x resolution
+    # (so IGN's ~1.19 m/px matrix is chosen for 1 m/px instead of dropping to ~0.60 m/px).
+    candidates = [m for m in matrices if m["res"] <= meters * 1.35]
+    pool = candidates if candidates else matrices
+    return min(pool, key=lambda m: abs(math.log(m["res"] / meters)))
 
 
-def _fetch_wmts_orthophoto(bounds: Box, meters: float, progress=None) -> np.ndarray:
+def _wmts_tile_range(box: Box, matrix: dict) -> tuple[int, int, int, int]:
+    tw, th, res = matrix["tile_w"], matrix["tile_h"], matrix["res"]
+    ox, oy = matrix["origin_x"], matrix["origin_y"]
+    span_x, span_y = tw * res, th * res
+    col_min = max(0, math.floor((box.x0 - ox) / span_x))
+    col_max = min(matrix["matrix_w"] - 1, math.floor((box.x1 - 1e-6 - ox) / span_x))
+    row_min = max(0, math.floor((oy - box.y1) / span_y))
+    row_max = min(matrix["matrix_h"] - 1, math.floor((oy - (box.y0 + 1e-6)) / span_y))
+    if col_max < col_min or row_max < row_min:
+        raise ValueError("Requested bounds fall outside WMTS tile matrix extent")
+    return row_min, row_max, col_min, col_max
+
+
+def _wms_cell_cache_file(c: Box, meters: float) -> Path:
+    an, al = round(c.width / meters), round(c.high / meters)
+    p = dict(
+        SERVICE="WMS",
+        VERSION="1.3.0",
+        REQUEST="GetMap",
+        LAYERS=PNOA_WMTS_LAYER,
+        STYLES="",
+        CRS="EPSG:25830",
+        BBOX=f"{c.x0:.1f},{c.y0:.1f},{c.x1:.1f},{c.y1:.1f}",
+        WIDTH=an,
+        HEIGHT=al,
+        FORMAT="image/jpeg",
+    )
+    return CACHE / f"{_cache_key(PNOA, p, None)}.img"
+
+
+def _fetch_wmts_orthophoto(bounds: Box, meters: float, progress=None, max_workers: int = 8) -> np.ndarray:
     from PIL import Image
 
     cap_params = dict(SERVICE="WMTS", REQUEST="GetCapabilities", VERSION="1.0.0")
     cap_xml, _ = _with_retries(
-        lambda: _download_cached(PNOA_WMTS, cap_params, extension="xml", delay=WMTS_TILE_DELAY),
+        lambda: _download_cached(PNOA_WMTS, cap_params, extension="xml", delay=0.0),
         "the WMTS capabilities",
         tries=3,
         log=progress,
@@ -544,17 +583,13 @@ def _fetch_wmts_orthophoto(bounds: Box, meters: float, progress=None) -> np.ndar
     ox, oy = matrix["origin_x"], matrix["origin_y"]
     span_x, span_y = tw * res, th * res
 
-    col_min = max(0, math.floor((bounds.x0 - ox) / span_x))
-    col_max = min(matrix["matrix_w"] - 1, math.floor((bounds.x1 - 1e-6 - ox) / span_x))
-    row_min = max(0, math.floor((oy - bounds.y1) / span_y))
-    row_max = min(matrix["matrix_h"] - 1, math.floor((oy - (bounds.y0 + 1e-6)) / span_y))
-    if col_max < col_min or row_max < row_min:
-        raise ValueError("Requested bounds fall outside WMTS tile matrix extent")
-
-    tiles = [(r, c) for r in range(row_min, row_max + 1) for c in range(col_min, col_max + 1)]
-    canvas_w = (col_max - col_min + 1) * tw
-    canvas_h = (row_max - row_min + 1) * th
-    canvas = Image.new("RGB", (canvas_w, canvas_h))
+    cells = list(bounds.grid_cells(PHOTO_CELL * meters if meters > 2 else PHOTO_CELL))
+    total_tiles = 0
+    for c in cells:
+        r0, r1, c0, c1 = _wmts_tile_range(c, matrix)
+        total_tiles += (r1 - r0 + 1) * (c1 - c0 + 1)
+    if progress:
+        progress(f"Orthophoto (WMTS): matrix {matrix['id']} ({res:.2f} m/px), {total_tiles} tiles across {len(cells)} cells")
 
     def good_tile(b, size=(tw, th)):
         im = Image.open(io.BytesIO(b), formats=("JPEG", "PNG"))
@@ -563,9 +598,8 @@ def _fetch_wmts_orthophoto(bounds: Box, meters: float, progress=None) -> np.ndar
         im.load()
         return True
 
-    cached_count = 0
-    step_log = max(1, len(tiles) // 8)
-    for i, (r, c) in enumerate(tiles):
+    def fetch_one(rc: tuple[int, int]):
+        r, col = rc
         params = dict(
             SERVICE="WMTS",
             REQUEST="GetTile",
@@ -575,33 +609,61 @@ def _fetch_wmts_orthophoto(bounds: Box, meters: float, progress=None) -> np.ndar
             TILEMATRIXSET=PNOA_WMTS_TMS,
             TILEMATRIX=matrix["id"],
             TILEROW=r,
-            TILECOL=c,
+            TILECOL=col,
             FORMAT="image/jpeg",
         )
-        b, cached = _with_retries(
-            lambda: _download_cached(PNOA_WMTS, params, extension="img", valid=good_tile, delay=WMTS_TILE_DELAY),
-            f"orthophoto tile {i + 1}/{len(tiles)}",
+        b = _with_retries(
+            lambda: _fetch_bytes(PNOA_WMTS, params, valid=good_tile),
+            f"orthophoto tile r={r} c={col}",
             tries=4,
             log=progress,
         )
-        if cached:
-            cached_count += 1
-        im = Image.open(io.BytesIO(b), formats=("JPEG", "PNG")).convert("RGB")
-        canvas.paste(im, ((c - col_min) * tw, (r - row_min) * th))
-        if progress and ((i + 1) % step_log == 0 or i + 1 == len(tiles)):
-            progress(f"Orthophoto (WMTS), {i + 1} of {len(tiles)} tiles ({cached_count} cached)")
+        return r, col, b
 
-    grid_x0 = ox + col_min * span_x
-    grid_y1 = oy - row_min * span_y
-    crop_box = (
-        (bounds.x0 - grid_x0) / res,
-        (grid_y1 - bounds.y1) / res,
-        (bounds.x1 - grid_x0) / res,
-        (grid_y1 - bounds.y0) / res,
-    )
-    target_size = (round(bounds.width / meters), round(bounds.high / meters))
-    cropped = canvas.crop(crop_box).resize(target_size, Image.Resampling.BILINEAR)
-    return np.asarray(cropped, dtype="uint8")[::-1]
+    out = np.zeros((round(bounds.high / meters), round(bounds.width / meters), 3), "uint8")
+    for i, c in enumerate(cells):
+        an, al = round(c.width / meters), round(c.high / meters)
+        cache_file = _wms_cell_cache_file(c, meters)
+        if cache_file.exists():
+            im = Image.open(io.BytesIO(cache_file.read_bytes()), formats=("JPEG", "PNG")).convert("RGB")
+            if im.size == (an, al):
+                arr = np.asarray(im, dtype="uint8")[::-1]
+                f, k = round((c.y0 - bounds.y0) / meters), round((c.x0 - bounds.x0) / meters)
+                out[f : f + al, k : k + an] = arr
+                if progress:
+                    progress(f"Orthophoto (WMTS), cell {i + 1} of {len(cells)} (cached)")
+                continue
+
+        row_min, row_max, col_min, col_max = _wmts_tile_range(c, matrix)
+        tiles = [(r, col) for r in range(row_min, row_max + 1) for col in range(col_min, col_max + 1)]
+        canvas = Image.new("RGB", ((col_max - col_min + 1) * tw, (row_max - row_min + 1) * th))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for r, col, b in pool.map(fetch_one, tiles):
+                tile_im = Image.open(io.BytesIO(b), formats=("JPEG", "PNG")).convert("RGB")
+                canvas.paste(tile_im, ((col - col_min) * tw, (r - row_min) * th))
+
+        grid_x0 = ox + col_min * span_x
+        grid_y1 = oy - row_min * span_y
+        crop_box = (
+            (c.x0 - grid_x0) / res,
+            (grid_y1 - c.y1) / res,
+            (c.x1 - grid_x0) / res,
+            (grid_y1 - c.y0) / res,
+        )
+        cell_im = canvas.crop(crop_box).resize((an, al), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        cell_im.save(buf, format="JPEG", quality=92)
+        CACHE.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_suffix(".part")
+        tmp.write_bytes(buf.getvalue())
+        tmp.rename(cache_file)
+
+        f, k = round((c.y0 - bounds.y0) / meters), round((c.x0 - bounds.x0) / meters)
+        out[f : f + al, k : k + an] = np.asarray(cell_im, dtype="uint8")[::-1]
+        if progress:
+            progress(f"Orthophoto (WMTS), cell {i + 1} of {len(cells)} ({len(tiles)} tiles)")
+
+    return out
 
 
 def orthophoto(bounds: Box, progress=None, use_wmts: bool = True) -> np.ndarray:

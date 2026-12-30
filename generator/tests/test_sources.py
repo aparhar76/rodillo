@@ -141,10 +141,20 @@ def test_non_retryable_404_fails_immediately(street_net):
     assert street_net.pauses == []
 
 
-def test_wmts_orthophoto_stitches_tiles_and_crops(street_net):
+def test_select_wmts_matrix_prefers_1_19_over_0_60():
+    matrices = [
+        {"id": "15", "res": 2.38},
+        {"id": "16", "res": 1.19},
+        {"id": "17", "res": 0.595},
+    ]
+    assert F._select_wmts_matrix(matrices, 1.0)["id"] == "16"
+    assert F._select_wmts_matrix(matrices, 2.0)["id"] == "15"
+
+
+def test_wmts_orthophoto_stitches_tiles_and_caches_cells_only(street_net):
     from PIL import Image
 
-    # 1.0 m/px => ScaleDenominator = 1.0 / 0.00028 = 3571.428571...
+    # Include both ~1.19 m/px and ~0.60 m/px matrices to confirm 1.19 is selected for meters=1.
     cap_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
     <Capabilities xmlns="http://www.opengis.net/wmts/1.0" xmlns:ows="http://www.opengis.net/ows/1.1">
       <Contents>
@@ -160,13 +170,22 @@ def test_wmts_orthophoto_stitches_tiles_and_crops(street_net):
             <MatrixHeight>10</MatrixHeight>
           </TileMatrix>
           <TileMatrix>
-            <ows:Identifier>1</ows:Identifier>
-            <ScaleDenominator>{1.0 / 0.00028:.6f}</ScaleDenominator>
+            <ows:Identifier>16</ows:Identifier>
+            <ScaleDenominator>{1.19 / 0.00028:.6f}</ScaleDenominator>
             <TopLeftCorner>0 10000</TopLeftCorner>
             <TileWidth>256</TileWidth>
             <TileHeight>256</TileHeight>
             <MatrixWidth>100</MatrixWidth>
             <MatrixHeight>100</MatrixHeight>
+          </TileMatrix>
+          <TileMatrix>
+            <ows:Identifier>17</ows:Identifier>
+            <ScaleDenominator>{0.595 / 0.00028:.6f}</ScaleDenominator>
+            <TopLeftCorner>0 10000</TopLeftCorner>
+            <TileWidth>256</TileWidth>
+            <TileHeight>256</TileHeight>
+            <MatrixWidth>200</MatrixWidth>
+            <MatrixHeight>200</MatrixHeight>
           </TileMatrix>
         </TileMatrixSet>
       </Contents>
@@ -184,10 +203,22 @@ def test_wmts_orthophoto_stitches_tiles_and_crops(street_net):
 
     street_net.plan["f"] = handle
     logs = []
-    # 512x512 m box at top-left => 2x2 tiles
+    # 512x512 m box at top-left => 1 cell, 2x2 tiles at 1.19 m/px (span ~304.6 m/tile)
     img = F.orthophoto(F.Box(0, 9488, 512, 10000), progress=logs.append, use_wmts=True)
     assert img.shape == (512, 512, 3)
-    assert any("WMTS" in m and "4 of 4 tiles" in m for m in logs)
+    assert any("matrix 16 (1.19 m/px)" in m for m in logs)
+    assert any("cell 1 of 1 (4 tiles)" in m for m in logs)
+    # Only ONE stitched cell .img file is written to cache (not 4 tile files).
+    assert len(list(F.CACHE.glob("*.img"))) == 1
+    assert street_net.pauses == []
+
+    # Re-running hits the cached cell without requesting any tiles.
+    street_net.requested.clear()
+    logs.clear()
+    img2 = F.orthophoto(F.Box(0, 9488, 512, 10000), progress=logs.append, use_wmts=True)
+    assert img2.shape == (512, 512, 3)
+    assert street_net.requested == []
+    assert any("cell 1 of 1 (cached)" in m for m in logs)
 
 
 def test_wmts_failure_falls_back_to_wms_with_subdivision(street_net):
