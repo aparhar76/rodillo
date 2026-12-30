@@ -7,10 +7,13 @@ import hashlib
 import io
 import json
 import math
+import random
 import re
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import numpy as np
@@ -22,8 +25,17 @@ ATTRIBUTION = "© OpenStreetMap contributors (ODbL) · © IGN/CNIG (CC BY 4.0) �
 WCS = "https://servicios.idee.es/wcs-inspire/mdt"
 WCS_HEIGHTS = "https://wcs-mds.idee.es/mds"
 PNOA = "https://www.ign.es/wms-inspire/pnoa-ma"
+PNOA_WMTS = "https://www.ign.es/wmts/pnoa-ma"
+PNOA_WMTS_LAYER = "OI.OrthoimageCoverage"
+PNOA_WMTS_TMS = "EPSG:25830"
 LIDAR = "https://wms-mapa-lidar.idee.es/lidar"
 OVERPASS = ("https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter")
+USER_AGENT = "rodillo-route-generator/0.1 (+https://github.com/aparhar76/rodillo)"
+REQUEST_DELAY = 0.6  # polite minimum gap (s) between uncached dynamic WMS/WCS requests
+WMTS_TILE_DELAY = 0.15  # lighter gap (s) between uncached static WMTS tile requests
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+NON_RETRYABLE_STATUSES = {400, 401, 403, 404, 405, 410, 422}
+MAX_WMS_SUBDIVIDE_PX = 2000  # subdivide failing cells larger than 2000x2000 px into 4 quadrants
 HIGHWAY_TYPES = (
     "motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|pedestrian|cycleway|path|track|footway"
     "|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link"
@@ -140,43 +152,139 @@ def _ca_bundle():
     return str(f)
 
 
-def _request(url, params, data):
-    import requests
+_SESSION = None
+_last_request_at = 0.0
 
+
+class _NonRetryableError(RuntimeError):
+    """HTTP 4xx client error that retrying will not fix."""
+
+
+class _HttpStatusError(RuntimeError):
+    """HTTP error carrying status code and optional Retry-After delay."""
+
+    def __init__(self, status_code: int, message: str, retry_after: float | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def _session():
+    global _SESSION
+    if _SESSION is None:
+        import requests
+        from requests.adapters import HTTPAdapter
+
+        s = requests.Session()
+        s.headers.update({"User-Agent": USER_AGENT})
+        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        s.mount("https://", adapter)
+        s.mount("http://", adapter)
+        _SESSION = s
+    return _SESSION
+
+
+def _parse_retry_after(headers) -> float | None:
+    if not headers:
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if not raw:
+        return None
+    raw = str(raw).strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError):
+        return None
+
+
+def _pace(delay: float):
+    global _last_request_at
+    if delay <= 0:
+        return
+    now = time.monotonic()
+    wait = delay - (now - _last_request_at)
+    if _last_request_at > 0 and wait > 0:
+        time.sleep(wait)
+    _last_request_at = time.monotonic()
+
+
+def _error_summary(exc: Exception) -> str:
+    if isinstance(exc, _HttpStatusError):
+        return f"HTTP {exc.status_code}"
+    text = str(exc).strip().replace("\n", " ")
+    if len(text) > 120:
+        text = text[:117] + "..."
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def _request(url, params, data):
     own = "catastro.hacienda.gob.es" in url
-    return requests.request(
+    return _session().request(
         "POST" if data else "GET",
         url,
         params=params,
         data=data,
-        timeout=120,
-        headers={"User-Agent": "local-terrain"},
+        timeout=(20, 120),
+        headers={"User-Agent": USER_AGENT},
         verify=_ca_bundle() if own else True,
     )
 
 
-def download(url, params=None, data=None, extension="bin", valid=lambda b: True):
+def _download_cached(url, params=None, data=None, extension="bin", valid=lambda b: True, delay: float = 0.0) -> tuple[bytes, bool]:
     f = CACHE / f"{_cache_key(url, params, data)}.{extension}"
     if f.exists():
-        return f.read_bytes()
+        return f.read_bytes(), True
+    _pace(delay)
     r = _request(url, params, data)
-    if r.status_code != 200 or b"ExceptionReport" in r.content[:600] or not valid(r.content):
-        raise RuntimeError(f"{r.status_code} {r.content[:160]!r}")
+    headers = getattr(r, "headers", None)
+    if r.status_code != 200:
+        msg = f"HTTP {r.status_code} {r.content[:160]!r}"
+        if r.status_code in NON_RETRYABLE_STATUSES:
+            raise _NonRetryableError(msg)
+        raise _HttpStatusError(r.status_code, msg, retry_after=_parse_retry_after(headers))
+    if b"ExceptionReport" in r.content[:600]:
+        raise RuntimeError(f"Service ExceptionReport: {r.content[:160]!r}")
+    if not valid(r.content):
+        raise RuntimeError(f"Invalid or incomplete response ({len(r.content)} bytes)")
     CACHE.mkdir(parents=True, exist_ok=True)
     t = f.with_suffix(".part")
     t.write_bytes(r.content)
     t.rename(f)  # a partial download is never left in the cache
-    return r.content
+    return r.content, False
 
 
-def _with_retries(what, where, tries=4):
+def download(url, params=None, data=None, extension="bin", valid=lambda b: True):
+    return _download_cached(url, params, data, extension=extension, valid=valid)[0]
+
+
+def _retry_delay(attempt: int, exc: Exception) -> float:
+    if isinstance(exc, _HttpStatusError) and exc.retry_after is not None:
+        return min(120.0, max(1.0, exc.retry_after))
+    base = min(90.0, 5.0 * (2**attempt))
+    return min(90.0, base * random.uniform(0.8, 1.2))
+
+
+def _with_retries(what, where, tries=6, log=None):
     for i in range(tries):
         try:
             return what()
+        except _NonRetryableError as e:
+            raise NoData(f"Could not download {where} ({_error_summary(e)}).") from e
         except Exception as e:
+            reason = _error_summary(e)
             if i == tries - 1:
-                raise NoData(f"Could not download {where}. Try again: what is already downloaded is reused") from e
-            time.sleep(5 * (i + 1))
+                raise NoData(f"Could not download {where} ({reason}). Try again: what is already downloaded is reused") from e
+            delay = _retry_delay(i, e)
+            if log:
+                log(f"{where.capitalize()} failed ({reason}), retrying in {delay:.0f}s ({i + 1}/{tries})")
+            time.sleep(delay)
 
 
 # ---------- layers ----------
@@ -195,7 +303,7 @@ def fill_holes(z, cap=100, x0=0.0, y0=0.0, step=1.0):
     return z[tuple(i)]
 
 
-def _relief_cell(c: Box, step):
+def _relief_cell(c: Box, step, log=None):
     import tifffile
 
     p = [
@@ -207,7 +315,9 @@ def _relief_cell(c: Box, step):
         ("SUBSET", f"y({c.y0 - 10},{c.y1 + 10})"),
         ("FORMAT", "image/tiff"),
     ]
-    b = _with_retries(lambda: download(WCS, p, extension="tif"), "the relief")
+    b, cached = _with_retries(
+        lambda: _download_cached(WCS, p, extension="tif", delay=REQUEST_DELAY), "the relief", log=log
+    )
     with tifffile.TiffFile(io.BytesIO(b)) as t:
         pag = t.pages[0]
         z = pag.asarray().astype("float32")
@@ -218,7 +328,10 @@ def _relief_cell(c: Box, step):
     f, k = np.mgrid[0 : round(c.high / step) + 1, 0 : round(c.width / step) + 1] * step
     # Nearest neighbor where there is a gap, so the null value is not mixed with good elevations.
     z = np.where(np.isfinite(z) & (z > -100), z, np.nan)
-    return ndi.map_coordinates(z, [(f + c.y0 - south) / py, (k + c.x0 - west) / px], order=1, mode="nearest").astype("float32")
+    return (
+        ndi.map_coordinates(z, [(f + c.y0 - south) / py, (k + c.x0 - west) / px], order=1, mode="nearest").astype("float32"),
+        cached,
+    )
 
 
 def businesses(bounds: Box) -> list[dict]:
@@ -281,66 +394,241 @@ def house_heights(bounds: Box, step: float = 2.5, layer: str = "mdsn_e025") -> n
     return out
 
 
-def relief(bounds: Box, step: float = 5.0) -> np.ndarray:
+def relief(bounds: Box, step: float = 5.0, progress=None) -> np.ndarray:
     """Nodes every `step` meters. Row 0 is south."""
     z = np.full((round(bounds.high / step) + 1, round(bounds.width / step) + 1), np.nan, "float32")
-    for c in bounds.grid_cells(RELIEF_CELL):
-        q = _relief_cell(c, step)
+    cells = list(bounds.grid_cells(RELIEF_CELL))
+    for i, c in enumerate(cells):
+        q, cached = _relief_cell(c, step, log=progress)
+        if progress:
+            progress(f"Relief, {i + 1} of {len(cells)}" + (" (cached)" if cached else ""))
         f, k = round((c.y0 - bounds.y0) / step), round((c.x0 - bounds.x0) / step)
         z[f : f + q.shape[0], k : k + q.shape[1]] = q
     return fill_holes(z, x0=bounds.x0, y0=bounds.y0, step=step)
 
 
-def _fetch_map(url, layer, bounds, meters, image_format, name):
+def _subdivide_box(c: Box) -> list[Box]:
+    mx = c.x0 + round(c.width / 2)
+    my = c.y0 + round(c.high / 2)
+    return [
+        Box(c.x0, c.y0, mx, my),
+        Box(mx, c.y0, c.x1, my),
+        Box(c.x0, my, mx, c.y1),
+        Box(mx, my, c.x1, c.y1),
+    ]
+
+
+def _fetch_wms_cell(url, layer, c: Box, meters, image_format, name, progress=None, allow_subdivide=True) -> tuple[np.ndarray, bool]:
     from PIL import Image
 
-    out = np.zeros((round(bounds.high / meters), round(bounds.width / meters), 3), "uint8")
+    an, al = round(c.width / meters), round(c.high / meters)
+    p = dict(
+        SERVICE="WMS",
+        VERSION="1.3.0",
+        REQUEST="GetMap",
+        LAYERS=layer,
+        STYLES="",
+        CRS="EPSG:25830",
+        BBOX=f"{c.x0:.1f},{c.y0:.1f},{c.x1:.1f},{c.y1:.1f}",
+        WIDTH=an,
+        HEIGHT=al,
+        FORMAT=image_format,
+    )
 
-    def open(b):
+    def open_img(b):
         return Image.open(io.BytesIO(b), formats=("PNG", "JPEG"))
 
-    for c in bounds.grid_cells(PHOTO_CELL * meters if meters > 2 else PHOTO_CELL):
-        an, al = round(c.width / meters), round(c.high / meters)
-        p = dict(
-            SERVICE="WMS",
-            VERSION="1.3.0",
-            REQUEST="GetMap",
-            LAYERS=layer,
-            STYLES="",
-            CRS="EPSG:25830",
-            BBOX=f"{c.x0:.1f},{c.y0:.1f},{c.x1:.1f},{c.y1:.1f}",
-            WIDTH=an,
-            HEIGHT=al,
-            FORMAT=image_format,
+    def good(b, size=(an, al)):
+        im = open_img(b)
+        if im.size != size:  # checked before decompressing
+            return False
+        im.load()
+        return True
+
+    can_subdivide = allow_subdivide and max(an, al) > MAX_WMS_SUBDIVIDE_PX
+    try:
+        # Try fewer attempts on a large cell before subdividing into smaller 4 MP requests.
+        b, cached = _with_retries(
+            lambda: _download_cached(url, p, extension="img", valid=good, delay=REQUEST_DELAY),
+            name,
+            tries=2 if can_subdivide else 6,
+            log=progress,
         )
+        return np.asarray(open_img(b).convert("RGB"))[::-1], cached
+    except NoData as exc:
+        if not can_subdivide or "HTTP 400" in str(exc) or "HTTP 404" in str(exc):
+            raise
+        if progress:
+            progress(f"{name.capitalize()} cell {an}x{al} failed, subdividing into 4 smaller requests...")
+        out = np.zeros((al, an, 3), "uint8")
+        all_cached = True
+        for sub in _subdivide_box(c):
+            if sub.width <= 0 or sub.high <= 0:
+                continue
+            sub_im, sub_cached = _fetch_wms_cell(url, layer, sub, meters, image_format, name, progress=progress, allow_subdivide=True)
+            all_cached = all_cached and sub_cached
+            sf, sk = round((sub.y0 - c.y0) / meters), round((sub.x0 - c.x0) / meters)
+            out[sf : sf + sub_im.shape[0], sk : sk + sub_im.shape[1]] = sub_im
+        return out, all_cached
 
-        def good(b, size=(an, al)):
-            im = open(b)
-            if im.size != size:  # checked before decompressing
-                return False
-            im.load()
-            return True
 
-        b = _with_retries(lambda: download(url, p, extension="img", valid=good), name)
-        im = np.asarray(open(b).convert("RGB"))[::-1]
+def _fetch_map(url, layer, bounds, meters, image_format, name, progress=None):
+    out = np.zeros((round(bounds.high / meters), round(bounds.width / meters), 3), "uint8")
+    cells = list(bounds.grid_cells(PHOTO_CELL * meters if meters > 2 else PHOTO_CELL))
+    label = name.removeprefix("the ")
+    label = label[:1].upper() + label[1:]
+    for i, c in enumerate(cells):
+        im, cached = _fetch_wms_cell(url, layer, c, meters, image_format, name, progress=progress)
+        if progress:
+            progress(f"{label}, {i + 1} of {len(cells)}" + (" (cached)" if cached else ""))
         f, k = round((c.y0 - bounds.y0) / meters), round((c.x0 - bounds.x0) / meters)
-        out[f : f + al, k : k + an] = im
+        out[f : f + im.shape[0], k : k + im.shape[1]] = im
     return out
 
 
-def orthophoto(bounds: Box) -> np.ndarray:
-    """1 m per pixel, row 0 to the south."""
-    return _fetch_map(PNOA, "OI.OrthoimageCoverage", bounds, 1, "image/jpeg", "the orthophoto")
+def _parse_wmts_matrix_set(xml_bytes: bytes, tms_id: str = PNOA_WMTS_TMS) -> list[dict]:
+    root = ET.fromstring(xml_bytes)
+    strip = lambda tag: tag.split("}", 1)[-1]
+    for tms in root.iter():
+        if strip(tms.tag) != "TileMatrixSet":
+            continue
+        ident = next((ch.text.strip() for ch in tms if strip(ch.tag) == "Identifier" and ch.text), None)
+        if ident != tms_id:
+            continue
+        matrices = []
+        for tm in tms:
+            if strip(tm.tag) != "TileMatrix":
+                continue
+            fields = {strip(ch.tag): (ch.text or "").strip() for ch in tm}
+            tl = [float(v) for v in fields["TopLeftCorner"].split()]
+            # Spain in EPSG:25830 has easting < 1.2M and northing ~3.9M-5.0M; handle either axis order.
+            ox, oy = (tl[1], tl[0]) if tl[0] > 2_000_000 and tl[1] < 2_000_000 else (tl[0], tl[1])
+            scale = float(fields["ScaleDenominator"])
+            tw, th = int(fields["TileWidth"]), int(fields["TileHeight"])
+            res = scale * 0.00028  # OGC WMTS standard pixel size in meters
+            matrices.append(
+                {
+                    "id": fields["Identifier"],
+                    "res": res,
+                    "origin_x": ox,
+                    "origin_y": oy,
+                    "tile_w": tw,
+                    "tile_h": th,
+                    "matrix_w": int(fields["MatrixWidth"]),
+                    "matrix_h": int(fields["MatrixHeight"]),
+                }
+            )
+        if matrices:
+            return sorted(matrices, key=lambda m: m["res"], reverse=True)
+    raise ValueError(f"TileMatrixSet {tms_id} not found in WMTS capabilities")
 
 
-def far_orthophoto(bounds: Box) -> np.ndarray:
-    """10 m per pixel, for the background mountains."""
-    return _fetch_map(PNOA, "OI.OrthoimageCoverage", bounds, 10, "image/jpeg", "the orthophoto")
+def _select_wmts_matrix(matrices: list[dict], meters: float) -> dict:
+    # Prefer the coarsest level that is still at least as detailed as requested (15% tolerance).
+    detailed = [m for m in matrices if m["res"] <= meters * 1.15]
+    return detailed[0] if detailed else matrices[-1]
 
 
-def lidar(bounds: Box) -> np.ndarray:
+def _fetch_wmts_orthophoto(bounds: Box, meters: float, progress=None) -> np.ndarray:
+    from PIL import Image
+
+    cap_params = dict(SERVICE="WMTS", REQUEST="GetCapabilities", VERSION="1.0.0")
+    cap_xml, _ = _with_retries(
+        lambda: _download_cached(PNOA_WMTS, cap_params, extension="xml", delay=WMTS_TILE_DELAY),
+        "the WMTS capabilities",
+        tries=3,
+        log=progress,
+    )
+    matrix = _select_wmts_matrix(_parse_wmts_matrix_set(cap_xml, PNOA_WMTS_TMS), meters)
+    tw, th, res = matrix["tile_w"], matrix["tile_h"], matrix["res"]
+    ox, oy = matrix["origin_x"], matrix["origin_y"]
+    span_x, span_y = tw * res, th * res
+
+    col_min = max(0, math.floor((bounds.x0 - ox) / span_x))
+    col_max = min(matrix["matrix_w"] - 1, math.floor((bounds.x1 - 1e-6 - ox) / span_x))
+    row_min = max(0, math.floor((oy - bounds.y1) / span_y))
+    row_max = min(matrix["matrix_h"] - 1, math.floor((oy - (bounds.y0 + 1e-6)) / span_y))
+    if col_max < col_min or row_max < row_min:
+        raise ValueError("Requested bounds fall outside WMTS tile matrix extent")
+
+    tiles = [(r, c) for r in range(row_min, row_max + 1) for c in range(col_min, col_max + 1)]
+    canvas_w = (col_max - col_min + 1) * tw
+    canvas_h = (row_max - row_min + 1) * th
+    canvas = Image.new("RGB", (canvas_w, canvas_h))
+
+    def good_tile(b, size=(tw, th)):
+        im = Image.open(io.BytesIO(b), formats=("JPEG", "PNG"))
+        if im.size != size:
+            return False
+        im.load()
+        return True
+
+    cached_count = 0
+    step_log = max(1, len(tiles) // 8)
+    for i, (r, c) in enumerate(tiles):
+        params = dict(
+            SERVICE="WMTS",
+            REQUEST="GetTile",
+            VERSION="1.0.0",
+            LAYER=PNOA_WMTS_LAYER,
+            STYLE="default",
+            TILEMATRIXSET=PNOA_WMTS_TMS,
+            TILEMATRIX=matrix["id"],
+            TILEROW=r,
+            TILECOL=c,
+            FORMAT="image/jpeg",
+        )
+        b, cached = _with_retries(
+            lambda: _download_cached(PNOA_WMTS, params, extension="img", valid=good_tile, delay=WMTS_TILE_DELAY),
+            f"orthophoto tile {i + 1}/{len(tiles)}",
+            tries=4,
+            log=progress,
+        )
+        if cached:
+            cached_count += 1
+        im = Image.open(io.BytesIO(b), formats=("JPEG", "PNG")).convert("RGB")
+        canvas.paste(im, ((c - col_min) * tw, (r - row_min) * th))
+        if progress and ((i + 1) % step_log == 0 or i + 1 == len(tiles)):
+            progress(f"Orthophoto (WMTS), {i + 1} of {len(tiles)} tiles ({cached_count} cached)")
+
+    grid_x0 = ox + col_min * span_x
+    grid_y1 = oy - row_min * span_y
+    crop_box = (
+        (bounds.x0 - grid_x0) / res,
+        (grid_y1 - bounds.y1) / res,
+        (bounds.x1 - grid_x0) / res,
+        (grid_y1 - bounds.y0) / res,
+    )
+    target_size = (round(bounds.width / meters), round(bounds.high / meters))
+    cropped = canvas.crop(crop_box).resize(target_size, Image.Resampling.BILINEAR)
+    return np.asarray(cropped, dtype="uint8")[::-1]
+
+
+def orthophoto(bounds: Box, progress=None, use_wmts: bool = True) -> np.ndarray:
+    """1 m per pixel, row 0 to the south. Uses IGN WMTS with WMS fallback."""
+    if use_wmts:
+        try:
+            return _fetch_wmts_orthophoto(bounds, 1, progress=progress)
+        except Exception as e:
+            if progress:
+                progress(f"WMTS unavailable ({_error_summary(e)}), falling back to WMS...")
+    return _fetch_map(PNOA, "OI.OrthoimageCoverage", bounds, 1, "image/jpeg", "the orthophoto", progress=progress)
+
+
+def far_orthophoto(bounds: Box, progress=None, use_wmts: bool = True) -> np.ndarray:
+    """10 m per pixel, for the background mountains. Uses IGN WMTS with WMS fallback."""
+    if use_wmts:
+        try:
+            return _fetch_wmts_orthophoto(bounds, 10, progress=progress)
+        except Exception as e:
+            if progress:
+                progress(f"WMTS unavailable ({_error_summary(e)}), falling back to WMS...")
+    return _fetch_map(PNOA, "OI.OrthoimageCoverage", bounds, 10, "image/jpeg", "the orthophoto", progress=progress)
+
+
+def lidar(bounds: Box, progress=None) -> np.ndarray:
     """2 m per pixel, row 0 to the south."""
-    return _fetch_map(LIDAR, "EL.GridCoverage", bounds, 2, "image/png", "the LiDAR map")
+    return _fetch_map(LIDAR, "EL.GridCoverage", bounds, 2, "image/png", "the LiDAR map", progress=progress)
 
 
 def _overpass_query(c: Box, parse_filters=FILTERS):

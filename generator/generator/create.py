@@ -93,7 +93,7 @@ def create(file: Path, trim=300, name="", progress=print, destination: Path = RO
             f"Street lamps, road signs and poles are missing in {len(gaps)} areas: OpenStreetMap did not respond. Create the route again later"
         )
     progress("Relief")
-    z = sources.relief(frame, package.Z_STEP)
+    z = sources.relief(frame, package.Z_STEP, progress=progress)
     cars = [a for a in t.others if a.kind.removesuffix("_link") in package.CAR_HIGHWAYS]
     elevations = profile.edge_elevations(z, package.Z_STEP, t, cars)
     y = profile.profile(z, package.Z_STEP, t, elevations)
@@ -162,11 +162,11 @@ def create(file: Path, trim=300, name="", progress=print, destination: Path = RO
         )
 
     progress("Orthophoto")
-    photo = sources.orthophoto(near)
+    photo = sources.orthophoto(near, progress=progress)
     buildings.roofs(houses, photo, (near.x0 - frame.x0, near.y0 - frame.y0))
     facades.apply_to(houses)
     progress("LiDAR map")
-    li = sources.lidar(near)
+    li = sources.lidar(near, progress=progress)
     progress("Meadows and woodland")
     cover_grid = terrain.land_cover(photo, li, package.COVER_STEP)
     del li
@@ -301,7 +301,7 @@ def create(file: Path, trim=300, name="", progress=print, destination: Path = RO
             canopy=canopy,
             forest=forest,
             laser=laser,
-            far_photo=sources.far_orthophoto(frame),
+            far_photo=sources.far_orthophoto(frame, progress=progress),
             near=near,
             streets=streets,
         ),
