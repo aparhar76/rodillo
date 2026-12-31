@@ -341,9 +341,10 @@ def _relief_cell(c: Box, step, log=None):
     )
 
 
-def businesses(bounds: Box) -> list[dict]:
+def businesses(bounds: Box, crs_epsg: int = 25830) -> list[dict]:
     """Overture Maps bars and shops in the rectangle: name, class, location and confidence. Downloaded once and saved."""
-    f = CACHE / f"{_cache_key('overture', [bounds.x0, bounds.y0, bounds.x1, bounds.y1], None)}.businesses.json"
+    key_name = "overture" if crs_epsg == 25830 else f"overture-{crs_epsg}"
+    f = CACHE / f"{_cache_key(key_name, [bounds.x0, bounds.y0, bounds.x1, bounds.y1], None)}.businesses.json"
     if f.exists():
         return json.loads(f.read_text())
 
@@ -353,7 +354,7 @@ def businesses(bounds: Box) -> list[dict]:
 
         r = _request("https://overturemaps-us-west-2.s3.amazonaws.com/", {"list-type": "2", "prefix": "release/", "delimiter": "/"}, None)
         version = sorted(re.findall(r"<Prefix>release/([^/<]+)/</Prefix>", r.text))[-1]
-        lon, lat = Transformer.from_crs(25830, 4326, always_xy=True).transform(
+        lon, lat = Transformer.from_crs(crs_epsg, 4326, always_xy=True).transform(
             [bounds.x0, bounds.x1, bounds.x0, bounds.x1], [bounds.y0, bounds.y0, bounds.y1, bounds.y1]
         )
         c = duckdb.connect()
@@ -425,7 +426,9 @@ def _subdivide_box(c: Box) -> list[Box]:
     ]
 
 
-def _fetch_wms_cell(url, layer, c: Box, meters, image_format, name, progress=None, allow_subdivide=True) -> tuple[np.ndarray, bool]:
+def _fetch_wms_cell(
+    url, layer, c: Box, meters, image_format, name, progress=None, allow_subdivide=True, crs: str = "EPSG:25830"
+) -> tuple[np.ndarray, bool]:
     from PIL import Image
 
     an, al = round(c.width / meters), round(c.high / meters)
@@ -435,7 +438,7 @@ def _fetch_wms_cell(url, layer, c: Box, meters, image_format, name, progress=Non
         REQUEST="GetMap",
         LAYERS=layer,
         STYLES="",
-        CRS="EPSG:25830",
+        CRS=crs,
         BBOX=f"{c.x0:.1f},{c.y0:.1f},{c.x1:.1f},{c.y1:.1f}",
         WIDTH=an,
         HEIGHT=al,
@@ -472,20 +475,22 @@ def _fetch_wms_cell(url, layer, c: Box, meters, image_format, name, progress=Non
         for sub in _subdivide_box(c):
             if sub.width <= 0 or sub.high <= 0:
                 continue
-            sub_im, sub_cached = _fetch_wms_cell(url, layer, sub, meters, image_format, name, progress=progress, allow_subdivide=True)
+            sub_im, sub_cached = _fetch_wms_cell(
+                url, layer, sub, meters, image_format, name, progress=progress, allow_subdivide=True, crs=crs
+            )
             all_cached = all_cached and sub_cached
             sf, sk = round((sub.y0 - c.y0) / meters), round((sub.x0 - c.x0) / meters)
             out[sf : sf + sub_im.shape[0], sk : sk + sub_im.shape[1]] = sub_im
         return out, all_cached
 
 
-def _fetch_map(url, layer, bounds, meters, image_format, name, progress=None):
+def _fetch_map(url, layer, bounds, meters, image_format, name, progress=None, crs: str = "EPSG:25830"):
     out = np.zeros((round(bounds.high / meters), round(bounds.width / meters), 3), "uint8")
     cells = list(bounds.grid_cells(PHOTO_CELL * meters if meters > 2 else PHOTO_CELL))
     label = name.removeprefix("the ")
     label = label[:1].upper() + label[1:]
     for i, c in enumerate(cells):
-        im, cached = _fetch_wms_cell(url, layer, c, meters, image_format, name, progress=progress)
+        im, cached = _fetch_wms_cell(url, layer, c, meters, image_format, name, progress=progress, crs=crs)
         if progress:
             progress(f"{label}, {i + 1} of {len(cells)}" + (" (cached)" if cached else ""))
         f, k = round((c.y0 - bounds.y0) / meters), round((c.x0 - bounds.x0) / meters)
@@ -693,10 +698,10 @@ def lidar(bounds: Box, progress=None) -> np.ndarray:
     return _fetch_map(LIDAR, "EL.GridCoverage", bounds, 2, "image/png", "the LiDAR map", progress=progress)
 
 
-def _overpass_query(c: Box, parse_filters=FILTERS):
+def _overpass_query(c: Box, parse_filters=FILTERS, crs_epsg: int = 25830):
     from pyproj import Transformer
 
-    lon, lat = Transformer.from_crs(25830, 4326, always_xy=True).transform([c.x0, c.x1, c.x0, c.x1], [c.y0, c.y0, c.y1, c.y1])
+    lon, lat = Transformer.from_crs(crs_epsg, 4326, always_xy=True).transform([c.x0, c.x1, c.x0, c.x1], [c.y0, c.y0, c.y1, c.y1])
     q = f"{min(lat):.4f},{min(lon):.4f},{max(lat):.4f},{max(lon):.4f}"
     return f"[out:json][timeout:90];({''.join(f'{f}({q});' for f in parse_filters)});out body geom;"
 
@@ -770,13 +775,19 @@ def _osm_cell(query_text, tries=12):
     raise NoData("OpenStreetMap is not responding. Try again in a few minutes: what is already downloaded is reused")
 
 
-def osm(bounds: Box, progress=lambda n, total_count: None, parse_filters=FILTERS, remaining_count: list | None = None) -> list[dict]:
+def osm(
+    bounds: Box,
+    progress=lambda n, total_count: None,
+    parse_filters=FILTERS,
+    remaining_count: list | None = None,
+    crs_epsg: int = 25830,
+) -> list[dict]:
     """With `remainingCount`, what cannot be downloaded does not stop the route: it is noted there and we carry on."""
     grid_cells, out = list(bounds.grid_cells(OSM_CELL)), {}
     for i, c in enumerate(grid_cells):
         progress(i, len(grid_cells))
         try:
-            fetched = _osm_cell(_overpass_query(c, parse_filters), 12 if remaining_count is None else 2)
+            fetched = _osm_cell(_overpass_query(c, parse_filters, crs_epsg=crs_epsg), 12 if remaining_count is None else 2)
         except NoData:
             if remaining_count is None:
                 raise

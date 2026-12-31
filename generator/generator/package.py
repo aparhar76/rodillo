@@ -992,7 +992,7 @@ def mount(
         "version": VERSION,
         "id": id,
         "name": name,
-        "attribution": ATTRIBUTION,
+        "attribution": layers.get("attribution") or ATTRIBUTION,
         "extent": round(road_trace.extent, 1),
         "climbGain": round(climb(centerline3d[:, 2])),
         "frame": {"width": A, "high": H, "side": SIDE},

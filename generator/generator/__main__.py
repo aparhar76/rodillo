@@ -1,7 +1,7 @@
 import argparse
 from pathlib import Path
 
-from . import circuit, facades
+from . import circuit, facades, providers
 from .create import ROUTES, create, zones
 from .sources import NoData, estimate
 from .package import RouteError, set_cover
@@ -21,6 +21,7 @@ def main():
         q.add_argument("file", type=Path)
         q.add_argument("--trim", type=float, default=300)
         q.add_argument("--name", default="")
+        q.add_argument("--country", choices=sorted(providers.PROVIDERS), default=None, help="override auto-detected country (es, fr)")
         if n == "create":
             q.add_argument(
                 "--remove",
@@ -59,13 +60,15 @@ def main():
         elif a.command == "save-facades":
             print(f"{facades.save_readings()} facades saved. Create the route again to see them")
         elif a.command == "estimate":
-            c, l = zones(read(a.file, a.trim))
+            ride = read(a.file, a.trim)
+            provider = providers.detect_provider(ride.lonlat, country=a.country)
+            c, l = zones(ride, provider)
             e = estimate(c, l)
             print(
-                f"Area of {c.width / 1000:.0f} x {c.high / 1000:.0f} km: {e['request_count']} requests, about {e['mb']} MB if nothing is downloaded yet"
+                f"[{provider.name}] Area of {c.width / 1000:.0f} x {c.high / 1000:.0f} km: {e['request_count']} requests, about {e['mb']} MB if nothing is downloaded yet"
             )
         else:
-            r = create(a.file, a.trim, a.name, removal=a.remove, between=a.segment)
+            r = create(a.file, a.trim, a.name, removal=a.remove, between=a.segment, country=a.country)
             print(f"{r['file_name']}: {r['mb']:.0f} MB, {r['data']['extent'] / 1000:.1f} km, {r['on_road_pct']:.0f} % on the map")
             for v in r["notices"]:
                 print(" ", v)

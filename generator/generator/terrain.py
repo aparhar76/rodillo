@@ -127,24 +127,24 @@ def _classify(aerial, lidar, n):
     forest = ndi.median_filter((cover_grid == WOODLAND).astype("uint8"), 5).astype(bool)
     cover_grid[forest] = WOODLAND
     cover_grid[~forest & (cover_grid == WOODLAND)] = SCRUB
-    li = np.stack([downscale(lidar[..., i]) for i in range(3)], 2)
-    water = (li[..., 2] > li[..., 0] + 45) & (li[..., 2] > 150)
-    house = (li[..., 0] > li[..., 1] + 45) & (li[..., 0] > li[..., 2] + 35)
-    cover_grid[ndi.binary_opening(water, iterations=1)] = WATER
-    cover_grid[house] = BUILT_UP
+    if lidar is not None:
+        li = np.stack([downscale(lidar[..., i]) for i in range(3)], 2)
+        water = (li[..., 2] > li[..., 0] + 45) & (li[..., 2] > 150)
+        house = (li[..., 0] > li[..., 1] + 45) & (li[..., 0] > li[..., 2] + 35)
+        cover_grid[ndi.binary_opening(water, iterations=1)] = WATER
+        cover_grid[house] = BUILT_UP
     return cover_grid
 
 
-def land_cover(aerial, lidar, step=2.5, block=2000, edge=40):
-    """By blocks with a margin, to avoid needing the whole area in memory at once."""
+def land_cover(aerial, lidar=None, step=2.5, block=2000, edge=40):
+    """By blocks with a margin, to avoid needing the whole area in memory at once. `lidar` may be None outside Spain."""
     H, W = aerial.shape[:2]
     out = np.zeros((round(H / step), round(W / step)), "uint8")
     for y in range(0, H, block):
         for x in range(0, W, block):
             y0, x0, y1, x1 = max(0, y - edge), max(0, x - edge), min(H, y + block + edge), min(W, x + block + edge)
-            c = _classify(
-                aerial[y0:y1, x0:x1], lidar[y0 // 2 : y1 // 2, x0 // 2 : x1 // 2], (round((y1 - y0) / step), round((x1 - x0) / step))
-            )
+            li_slice = None if lidar is None else lidar[y0 // 2 : y1 // 2, x0 // 2 : x1 // 2]
+            c = _classify(aerial[y0:y1, x0:x1], li_slice, (round((y1 - y0) / step), round((x1 - x0) / step)))
             a, b = round((y - y0) / step), round((x - x0) / step)
             f, k = round(y / step), round(x / step)
             n, m = round((min(H, y + block) - y) / step), round((min(W, x + block) - x) / step)

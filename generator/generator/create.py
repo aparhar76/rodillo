@@ -20,6 +20,7 @@ from . import (
     sources,
     package,
     profile,
+    providers,
     terrain,
 )
 from .targets import split
@@ -30,8 +31,9 @@ ROUTES = sources.ROOT / "data" / "routes"
 NEAR_MARGIN, FAR_MARGIN = 1500, 4000
 
 
-def zones(s):
-    return sources.rectangle_area(s.lonlat, NEAR_MARGIN), sources.rectangle_area(s.lonlat, FAR_MARGIN)
+def zones(s, provider=None):
+    p = provider or providers.detect_provider(s.lonlat)
+    return p.rectangle_area(s.lonlat, NEAR_MARGIN), p.rectangle_area(s.lonlat, FAR_MARGIN)
 
 
 def cuts(id, new_cuts=None, destination: Path = ROUTES) -> list:
@@ -70,21 +72,35 @@ def ridden_track(file: Path, trim=300, destination: Path = ROUTES, removal=None,
     return id, s
 
 
-def create(file: Path, trim=300, name="", progress=print, destination: Path = ROUTES, removal=None, between=None) -> dict:
+def create(
+    file: Path, trim=300, name="", progress=print, destination: Path = ROUTES, removal=None, between=None, country: str | None = None
+) -> dict:
     file = Path(file)
     progress("Reading the ride")
     id, s = ridden_track(file, trim, destination, removal, between)
+    provider = providers.detect_provider(s.lonlat, country=country)
+    progress(f"Country provider: {provider.name} ({provider.code}, EPSG:{provider.crs_epsg})")
     segments = split(s) if s.watts is not None else None
-    near, frame = zones(s)
+    near, frame = zones(s, provider)
     o = np.array([frame.x0, frame.y0])
-    to_meters = lambda g: sources.to_utm([(q["lon"], q["lat"]) for q in g]) - o
+    to_meters = lambda g: provider.to_projected([(q["lon"], q["lat"]) for q in g]) - o
 
     progress("Road map")
-    osm_elements = sources.osm(near, lambda i, n: progress(f"Road map, {i + 1} of {n}"))
+    osm_elements = sources.osm(near, lambda i, n: progress(f"Road map, {i + 1} of {n}"), crs_epsg=provider.crs_epsg)
     gaps: list[int] = []
-    details = sources.osm(near, lambda i, n: progress(f"Street lamps, road signs and poles, {i + 1} of {n}"), sources.DETAIL_FILTERS, gaps)
+    details = sources.osm(
+        near,
+        lambda i, n: progress(f"Street lamps, road signs and poles, {i + 1} of {n}"),
+        sources.DETAIL_FILTERS,
+        gaps,
+        crs_epsg=provider.crs_epsg,
+    )
     squares = sources.osm(
-        near, lambda i, n: progress(f"Squares, {i + 1} of {n}"), sources.SQUARE_FILTERS, []
+        near,
+        lambda i, n: progress(f"Squares, {i + 1} of {n}"),
+        sources.SQUARE_FILTERS,
+        [],
+        crs_epsg=provider.crs_epsg,
     )  # if it does not respond, the grass stays
     progress("Fitting the journey to the road")
     t = adjust(s, osm_elements, to_meters)
@@ -93,7 +109,7 @@ def create(file: Path, trim=300, name="", progress=print, destination: Path = RO
             f"Street lamps, road signs and poles are missing in {len(gaps)} areas: OpenStreetMap did not respond. Create the route again later"
         )
     progress("Relief")
-    z = sources.relief(frame, package.Z_STEP, progress=progress)
+    z = provider.relief(frame, package.Z_STEP, progress=progress)
     cars = [a for a in t.others if a.kind.removesuffix("_link") in package.CAR_HIGHWAYS]
     elevations = profile.edge_elevations(z, package.Z_STEP, t, cars)
     y = profile.profile(z, package.Z_STEP, t, elevations)
@@ -122,9 +138,9 @@ def create(file: Path, trim=300, name="", progress=print, destination: Path = RO
     z = terrain.embankment(terrain.settle(z, package.Z_STEP, ground), package.Z_STEP, streets, ground)
     z = terrain.clear_up(z, package.Z_STEP, ground)
 
-    progress("Catastro houses")
+    progress("Cadastral buildings" if provider.code != "es" else "Catastro houses")
     try:
-        portions = cadastre.buildings(near, lambda n: progress(f"Catastro houses, {n}"))
+        portions = provider.buildings(near, lambda n: progress(f"Buildings, {n}"))
     except sources.NoData as e:
         portions = []
         t.notices.append(f"{e}. Houses come from OpenStreetMap only")
@@ -132,9 +148,9 @@ def create(file: Path, trim=300, name="", progress=print, destination: Path = RO
 
     try:
         progress("Building heights")
-        buildings.measure(houses, sources.house_heights(near), (near.x0 - frame.x0, near.y0 - frame.y0))
+        buildings.measure(houses, provider.house_heights(near, kind="buildings"), (near.x0 - frame.x0, near.y0 - frame.y0))
     except sources.NoData as e:
-        t.notices.append(f"{e}. Heights come from the Catastro floor counts")
+        t.notices.append(f"{e}. Heights come from the building floor counts")
 
     z = terrain.flatten(z, package.Z_STEP, ground + streets, [c["footprint"] for c in houses])
     dense_lines = [
@@ -162,11 +178,13 @@ def create(file: Path, trim=300, name="", progress=print, destination: Path = RO
         )
 
     progress("Orthophoto")
-    photo = sources.orthophoto(near, progress=progress)
+    photo = provider.orthophoto(near, progress=progress)
     buildings.roofs(houses, photo, (near.x0 - frame.x0, near.y0 - frame.y0))
-    facades.apply_to(houses)
-    progress("LiDAR map")
-    li = sources.lidar(near, progress=progress)
+    if provider.code == "es":
+        facades.apply_to(houses)
+    li = provider.lidar_classification(near, progress=progress)
+    if li is not None:
+        progress("LiDAR map")
     progress("Meadows and woodland")
     cover_grid = terrain.land_cover(photo, li, package.COVER_STEP)
     del li
@@ -209,7 +227,7 @@ def create(file: Path, trim=300, name="", progress=print, destination: Path = RO
     progress("Tree cover height")
     canopy = None
     try:
-        v = sources.house_heights(near, layer="mdsn_v025")
+        v = provider.house_heights(near, kind="canopy")
         v[(cover_grid == terrain.ROADWAY) | (cover_grid == terrain.WATER)] = 0
         canopy = np.clip(np.round(v.reshape(v.shape[0] // 2, 2, v.shape[1] // 2, 2).max((1, 3)) * 4), 0, 255).astype("uint8")
     except sources.NoData as e:
@@ -218,14 +236,14 @@ def create(file: Path, trim=300, name="", progress=print, destination: Path = RO
     progress("Forest species")
     forest = None
     try:
-        forest = species.forests(near)
+        forest = provider.forests(near)
     except sources.NoData as e:
         t.notices.append(f"{e}. Meanwhile, forests use the usual species of a mountain area")
 
     progress("Walls and railings")
     own_routes = [a.points for a in t.edges if not a.tunnel]
     laser, remaining_count = (
-        edges.read(
+        provider.edges(
             np.concatenate([package.resample_line(q, 3) for q in own_routes]) + o,
             progress=lambda i, n: progress(f"Walls and railings, {i + 1} of {n}"),
         )
@@ -265,13 +283,13 @@ def create(file: Path, trim=300, name="", progress=print, destination: Path = RO
     fc = destination / f"{id}-streets.json"
     progress("Bars and shops")
     try:
-        businesses = sources.businesses(near)
+        businesses = sources.businesses(near, crs_epsg=provider.crs_epsg)
     except sources.NoData as e:
         businesses = []
         t.notices.append(f"{e}. Villages only show the businesses from OpenStreetMap")
     progress("Doorways")
     try:
-        house_doors = [{**q, "p": (q["p"][0] - o[0], q["p"][1] - o[1])} for q in cadastre.doorways(near)]
+        house_doors = [{**q, "p": (q["p"][0] - o[0], q["p"][1] - o[1])} for q in provider.doorways(near)]
     except sources.NoData as e:
         house_doors = []
         t.notices.append(f"{e}. Doorways have no number and are placed where they fit")
@@ -301,9 +319,10 @@ def create(file: Path, trim=300, name="", progress=print, destination: Path = RO
             canopy=canopy,
             forest=forest,
             laser=laser,
-            far_photo=sources.far_orthophoto(frame, progress=progress),
+            far_photo=provider.far_orthophoto(frame, progress=progress),
             near=near,
             streets=streets,
+            attribution=provider.attribution,
         ),
         json.loads(fx.read_text()) if fx.exists() else None,
         houses,
