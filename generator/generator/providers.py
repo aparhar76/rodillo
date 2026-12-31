@@ -8,14 +8,19 @@ France (EPSG:2154) uses IGN Géoplateforme (https://data.geopf.fr/, Licence Ouve
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import hashlib
+import html
 import io
 import json
 import math
 import os
+import re
+import secrets
 from abc import ABC, abstractmethod
 from pathlib import Path
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import numpy as np
 
@@ -50,7 +55,11 @@ PT_ORTHO_LAYER_2025 = "Ortos2025-RGB"
 PT_ORTHO_LAYER_2018 = "Ortos2018-RGB"
 PT_TERRARIUM_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
 PT_CDD_STAC_URL = "https://cdd.dgterritorio.gov.pt/eoapi/stac/search"
-PT_CDD_TOKEN_URL = "https://cdd.dgterritorio.gov.pt/auth/realms/cdd/protocol/openid-connect/token"
+PT_CDD_OIDC_BASE = "https://auth.cdd.dgterritorio.gov.pt/realms/dgterritorio/protocol/openid-connect"
+PT_CDD_AUTH_URL = f"{PT_CDD_OIDC_BASE}/auth"
+PT_CDD_TOKEN_URL = f"{PT_CDD_OIDC_BASE}/token"
+PT_CDD_CLIENT_ID = "aai-oidc-dgt"
+PT_CDD_REDIRECT_URI = "https://cdd.dgterritorio.gov.pt/auth/callback"
 PT_MDT_COLLECTION = "MDT-2m"
 PT_MDS_COLLECTION = "MDS-2m"
 PT_RELIEF_CELL = 4000
@@ -615,23 +624,105 @@ def decode_terrarium(rgb: np.ndarray) -> np.ndarray:
     return (arr[..., 0] * 256.0 + arr[..., 1] + arr[..., 2] / 256.0) - 32768.0
 
 
+def _pkce_pair() -> tuple[str, str]:
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(48)).rstrip(b"=").decode("ascii")
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def _dgt_parse_login_form(page_html: str, base_url: str) -> tuple[str, dict[str, str]]:
+    form_match = re.search(r"<form\b[^>]*\baction=[\"']([^\"']+)[\"'][^>]*>(.*?)</form>", page_html, re.S | re.I)
+    if not form_match:
+        raise sources.NoData("DGT CDD login form not found in Keycloak auth response")
+    action_url = urljoin(base_url, html.unescape(form_match.group(1)))
+    hidden = {}
+    for inp in re.finditer(r"<input\b[^>]*>", form_match.group(2), re.I):
+        tag = inp.group(0)
+        if not re.search(r"\btype=[\"']hidden[\"']", tag, re.I):
+            continue
+        name_m = re.search(r"\bname=[\"']([^\"']+)[\"']", tag, re.I)
+        val_m = re.search(r"\bvalue=[\"']([^\"']*)[\"']", tag, re.I)
+        if name_m:
+            hidden[name_m.group(1)] = html.unescape(val_m.group(1)) if val_m else ""
+    return action_url, hidden
+
+
 def _dgt_get_token(force_refresh: bool = False) -> str:
+    """Authenticate against DGT CDD Keycloak via OIDC Authorization Code + PKCE."""
     user = os.environ.get("DGT_USER", "").strip()
     password = os.environ.get("DGT_PASSWORD", "").strip()
     if not user or not password:
         raise sources.NoData("DGT CDD credentials not set (DGT_USER / DGT_PASSWORD)")
     if not force_refresh and "access_token" in _dgt_token_cache:
         return _dgt_token_cache["access_token"]
-    r = sources._request(
-        PT_CDD_TOKEN_URL,
-        None,
-        {"grant_type": "password", "client_id": "cdd-web", "username": user, "password": password},
+
+    session = sources._session()
+    verifier, challenge = _pkce_pair()
+    state = secrets.token_urlsafe(16)
+
+    # 1. GET Keycloak authorization endpoint to obtain login form and session cookies.
+    auth_resp = session.get(
+        PT_CDD_AUTH_URL,
+        params={
+            "client_id": PT_CDD_CLIENT_ID,
+            "redirect_uri": PT_CDD_REDIRECT_URI,
+            "response_type": "code",
+            "scope": "openid profile email",
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        },
+        timeout=(20, 60),
     )
-    if r.status_code != 200:
-        raise sources.NoData(f"DGT CDD authentication failed (HTTP {r.status_code})")
-    token = json.loads(r.content).get("access_token")
+    if auth_resp.status_code != 200:
+        raise sources.NoData(f"DGT CDD auth page request failed (HTTP {auth_resp.status_code})")
+
+    action_url, form_data = _dgt_parse_login_form(auth_resp.text, getattr(auth_resp, "url", PT_CDD_AUTH_URL))
+    form_data["username"] = user
+    form_data["password"] = password
+
+    # 2. POST credentials without following the SPA callback redirect; extract authorization code.
+    login_resp = session.post(action_url, data=form_data, allow_redirects=False, timeout=(20, 60))
+    code = None
+    next_url = None
+    for _ in range(5):
+        if login_resp.status_code not in (301, 302, 303, 307, 308):
+            break
+        location = login_resp.headers.get("Location") or login_resp.headers.get("location") or ""
+        if not location:
+            break
+        next_url = urljoin(getattr(login_resp, "url", action_url), location)
+        qs = parse_qs(urlparse(next_url).query)
+        if "code" in qs and qs["code"]:
+            code = qs["code"][0]
+            break
+        if "error" in qs:
+            raise sources.NoData(f"DGT CDD login error: {qs['error'][0]}")
+        login_resp = session.get(next_url, allow_redirects=False, timeout=(20, 60))
+
+    if not code:
+        status = login_resp.status_code
+        raise sources.NoData(
+            f"DGT CDD login did not return authorization code (HTTP {status}; check DGT_USER / DGT_PASSWORD)"
+        )
+
+    # 3. Exchange authorization code + PKCE verifier for bearer access token.
+    token_resp = session.post(
+        PT_CDD_TOKEN_URL,
+        data={
+            "grant_type": "authorization_code",
+            "client_id": PT_CDD_CLIENT_ID,
+            "code": code,
+            "redirect_uri": PT_CDD_REDIRECT_URI,
+            "code_verifier": verifier,
+        },
+        timeout=(20, 60),
+    )
+    if token_resp.status_code != 200:
+        raise sources.NoData(f"DGT CDD token exchange failed (HTTP {token_resp.status_code})")
+    token = json.loads(token_resp.content).get("access_token")
     if not token:
-        raise sources.NoData("DGT CDD authentication response did not include access_token")
+        raise sources.NoData("DGT CDD token response did not include access_token")
     _dgt_token_cache["access_token"] = token
     return token
 
@@ -653,6 +744,10 @@ def _fetch_dgt_stac_tiles(collection: str, bounds: sources.Box, crs_epsg: int, c
     if r.status_code != 200:
         raise sources.NoData(f"DGT CDD STAC search failed for {collection} (HTTP {r.status_code})")
     features = json.loads(r.content).get("features") or []
+    if not features:
+        if progress:
+            progress(f"DGT CDD STAC search returned 0 tiles for {collection} in bbox {[round(v, 4) for v in bbox]}")
+        return []
     cache_dir.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
     for i, feat in enumerate(features):
