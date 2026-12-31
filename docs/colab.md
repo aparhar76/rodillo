@@ -4,7 +4,7 @@ You can run the Python route generator in the cloud on a standard Google Colab *
 
 ## Open the notebook
 
-Open [`notebooks/generate_route_colab.ipynb`](https://colab.research.google.com/github/aparhar76/rodillo/blob/main/notebooks/generate_route_colab.ipynb) in Google Colab.
+Open [`notebooks/generate_route_colab.ipynb`](https://colab.research.google.com/github/aparhar76/rodillo/blob/custom/notebooks/generate_route_colab.ipynb) in Google Colab.
 
 ## Google Drive folder layout
 
