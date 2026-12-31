@@ -8,7 +8,6 @@ France (EPSG:2154) uses IGN Géoplateforme (https://data.geopf.fr/, Licence Ouve
 
 from __future__ import annotations
 
-import base64
 import concurrent.futures
 import hashlib
 import html
@@ -20,7 +19,7 @@ import re
 import secrets
 from abc import ABC, abstractmethod
 from pathlib import Path
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 
 import numpy as np
 
@@ -54,10 +53,9 @@ PT_WMS_2018 = "https://cartografia.dgterritorio.gov.pt/wms/ortos2018"
 PT_ORTHO_LAYER_2025 = "Ortos2025-RGB"
 PT_ORTHO_LAYER_2018 = "Ortos2018-RGB"
 PT_TERRARIUM_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
-PT_CDD_STAC_URL = "https://cdd.dgterritorio.gov.pt/eoapi/stac/search"
+PT_CDD_STAC_URL = "https://cdd.dgterritorio.gov.pt/dgt-be/v1/search"
 PT_CDD_OIDC_BASE = "https://auth.cdd.dgterritorio.gov.pt/realms/dgterritorio/protocol/openid-connect"
 PT_CDD_AUTH_URL = f"{PT_CDD_OIDC_BASE}/auth"
-PT_CDD_TOKEN_URL = f"{PT_CDD_OIDC_BASE}/token"
 PT_CDD_CLIENT_ID = "aai-oidc-dgt"
 PT_CDD_REDIRECT_URI = "https://cdd.dgterritorio.gov.pt/auth/callback"
 PT_MDT_COLLECTION = "MDT-2m"
@@ -615,19 +613,13 @@ class FranceProvider(Provider):
         return out
 
 
-_dgt_token_cache: dict[str, str] = {}
+_dgt_session_cache: dict[str, object] = {}
 
 
 def decode_terrarium(rgb: np.ndarray) -> np.ndarray:
     """Decode AWS/Mapzen Terrarium RGB PNG pixels into elevation in meters."""
     arr = np.asarray(rgb, dtype="float32")
     return (arr[..., 0] * 256.0 + arr[..., 1] + arr[..., 2] / 256.0) - 32768.0
-
-
-def _pkce_pair() -> tuple[str, str]:
-    verifier = base64.urlsafe_b64encode(secrets.token_bytes(48)).rstrip(b"=").decode("ascii")
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
-    return verifier, challenge
 
 
 def _dgt_parse_login_form(page_html: str, base_url: str) -> tuple[str, dict[str, str]]:
@@ -647,20 +639,30 @@ def _dgt_parse_login_form(page_html: str, base_url: str) -> tuple[str, dict[str,
     return action_url, hidden
 
 
-def _dgt_get_token(force_refresh: bool = False) -> str:
-    """Authenticate against DGT CDD Keycloak via OIDC Authorization Code + PKCE."""
+def _dgt_has_auth_cookie(session) -> bool:
+    cookies = getattr(session, "cookies", None)
+    if cookies is None:
+        return False
+    names = {c.name for c in cookies} if hasattr(cookies, "__iter__") and not isinstance(cookies, dict) else set(cookies.keys())
+    return bool(names & {"auth_session", "connect.sid"})
+
+
+def _dgt_session(force_refresh: bool = False):
+    """Authenticate against DGT CDD via Keycloak and retain session cookies (aai-oidc-dgt is confidential)."""
     user = os.environ.get("DGT_USER", "").strip()
     password = os.environ.get("DGT_PASSWORD", "").strip()
     if not user or not password:
         raise sources.NoData("DGT CDD credentials not set (DGT_USER / DGT_PASSWORD)")
-    if not force_refresh and "access_token" in _dgt_token_cache:
-        return _dgt_token_cache["access_token"]
+    if not force_refresh and "session" in _dgt_session_cache:
+        return _dgt_session_cache["session"]
 
-    session = sources._session()
-    verifier, challenge = _pkce_pair()
+    import requests
+
+    session = requests.Session()
+    session.headers.update({"User-Agent": sources.USER_AGENT})
     state = secrets.token_urlsafe(16)
 
-    # 1. GET Keycloak authorization endpoint to obtain login form and session cookies.
+    # 1. GET Keycloak authorization endpoint to obtain login form and cookies.
     auth_resp = session.get(
         PT_CDD_AUTH_URL,
         params={
@@ -669,8 +671,6 @@ def _dgt_get_token(force_refresh: bool = False) -> str:
             "response_type": "code",
             "scope": "openid profile email",
             "state": state,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
         },
         timeout=(20, 60),
     )
@@ -681,50 +681,28 @@ def _dgt_get_token(force_refresh: bool = False) -> str:
     form_data["username"] = user
     form_data["password"] = password
 
-    # 2. POST credentials without following the SPA callback redirect; extract authorization code.
-    login_resp = session.post(action_url, data=form_data, allow_redirects=False, timeout=(20, 60))
-    code = None
-    next_url = None
-    for _ in range(5):
-        if login_resp.status_code not in (301, 302, 303, 307, 308):
-            break
-        location = login_resp.headers.get("Location") or login_resp.headers.get("location") or ""
-        if not location:
-            break
-        next_url = urljoin(getattr(login_resp, "url", action_url), location)
-        qs = parse_qs(urlparse(next_url).query)
-        if "code" in qs and qs["code"]:
-            code = qs["code"][0]
-            break
-        if "error" in qs:
-            raise sources.NoData(f"DGT CDD login error: {qs['error'][0]}")
-        login_resp = session.get(next_url, allow_redirects=False, timeout=(20, 60))
-
-    if not code:
-        status = login_resp.status_code
+    # 2. POST credentials and follow redirects through /auth/callback so DGT sets session cookies.
+    login_resp = session.post(action_url, data=form_data, allow_redirects=True, timeout=(20, 60))
+    final_host = urlparse(getattr(login_resp, "url", "")).hostname or ""
+    if final_host != "cdd.dgterritorio.gov.pt" or not _dgt_has_auth_cookie(session):
         raise sources.NoData(
-            f"DGT CDD login did not return authorization code (HTTP {status}; check DGT_USER / DGT_PASSWORD)"
+            f"DGT CDD login did not establish session cookies (HTTP {login_resp.status_code}, host={final_host!r}; check DGT_USER / DGT_PASSWORD)"
         )
 
-    # 3. Exchange authorization code + PKCE verifier for bearer access token.
-    token_resp = session.post(
-        PT_CDD_TOKEN_URL,
-        data={
-            "grant_type": "authorization_code",
-            "client_id": PT_CDD_CLIENT_ID,
-            "code": code,
-            "redirect_uri": PT_CDD_REDIRECT_URI,
-            "code_verifier": verifier,
-        },
-        timeout=(20, 60),
-    )
-    if token_resp.status_code != 200:
-        raise sources.NoData(f"DGT CDD token exchange failed (HTTP {token_resp.status_code})")
-    token = json.loads(token_resp.content).get("access_token")
-    if not token:
-        raise sources.NoData("DGT CDD token response did not include access_token")
-    _dgt_token_cache["access_token"] = token
-    return token
+    _dgt_session_cache["session"] = session
+    return session
+
+
+def _select_dgt_asset(assets: dict) -> dict | None:
+    if not assets:
+        return None
+    for key in ("Data", "data"):
+        if key in assets and assets[key].get("href"):
+            return assets[key]
+    for v in assets.values():
+        if v.get("href") and "tiff" in str(v.get("type", "")).lower():
+            return v
+    return next((v for v in assets.values() if v.get("href")), None)
 
 
 def _fetch_dgt_stac_tiles(collection: str, bounds: sources.Box, crs_epsg: int, cache_dir: Path, progress=None) -> list[Path]:
@@ -733,38 +711,62 @@ def _fetch_dgt_stac_tiles(collection: str, bounds: sources.Box, crs_epsg: int, c
     to_4326 = Transformer.from_crs(crs_epsg, 4326, always_xy=True)
     lons, lats = to_4326.transform([bounds.x0, bounds.x1, bounds.x0, bounds.x1], [bounds.y0, bounds.y0, bounds.y1, bounds.y1])
     bbox = [float(min(lons)), float(min(lats)), float(max(lons)), float(max(lats))]
-    token = _dgt_get_token()
-    session = sources._session()
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    r = session.post(PT_CDD_STAC_URL, json={"collections": [collection], "bbox": bbox, "limit": 100}, headers=headers, timeout=(20, 120))
-    if r.status_code == 401:
-        token = _dgt_get_token(force_refresh=True)
-        headers["Authorization"] = f"Bearer {token}"
-        r = session.post(PT_CDD_STAC_URL, json={"collections": [collection], "bbox": bbox, "limit": 100}, headers=headers, timeout=(20, 120))
-    if r.status_code != 200:
-        raise sources.NoData(f"DGT CDD STAC search failed for {collection} (HTTP {r.status_code})")
-    features = json.loads(r.content).get("features") or []
+    session = _dgt_session()
+    headers = {"Content-Type": "application/json"}
+
+    # Search STAC and follow pagination links (rel == "next").
+    features: list[dict] = []
+    next_url: str | None = PT_CDD_STAC_URL
+    next_method = "POST"
+    next_body: dict | None = {"collections": [collection], "bbox": bbox, "limit": 100}
+    seen_pages: set[tuple[str, str, str]] = set()
+    for _ in range(50):
+        if not next_url:
+            break
+        page_key = (next_method, next_url, json.dumps(next_body, sort_keys=True) if next_body is not None else "")
+        if page_key in seen_pages:
+            break
+        seen_pages.add(page_key)
+        if next_method == "POST":
+            r = session.post(next_url, json=next_body, headers=headers, timeout=(20, 120))
+        else:
+            r = session.get(next_url, timeout=(20, 120))
+        if r.status_code in (401, 403):
+            session = _dgt_session(force_refresh=True)
+            if next_method == "POST":
+                r = session.post(next_url, json=next_body, headers=headers, timeout=(20, 120))
+            else:
+                r = session.get(next_url, timeout=(20, 120))
+        if r.status_code != 200:
+            raise sources.NoData(f"DGT CDD STAC search failed for {collection} (HTTP {r.status_code})")
+        payload = json.loads(r.content)
+        features.extend(payload.get("features") or [])
+
+        next_link = next((lnk for lnk in (payload.get("links") or []) if lnk.get("rel") == "next" and lnk.get("href")), None)
+        if not next_link:
+            break
+        next_url = next_link["href"]
+        next_method = str(next_link.get("method") or "GET").upper()
+        next_body = next_link.get("body") if next_method == "POST" else None
+
     if not features:
         if progress:
             progress(f"DGT CDD STAC search returned 0 tiles for {collection} in bbox {[round(v, 4) for v in bbox]}")
         return []
+
     cache_dir.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
     for i, feat in enumerate(features):
-        assets = feat.get("assets") or {}
-        asset = next(
-            (v for v in assets.values() if "tiff" in str(v.get("type", "")).lower() or str(v.get("href", "")).lower().endswith(".tif")),
-            None,
-        )
+        asset = _select_dgt_asset(feat.get("assets") or {})
         if not asset or not asset.get("href"):
             continue
         fid = str(feat.get("id") or hashlib.sha1(asset["href"].encode()).hexdigest()[:12])
         dest = cache_dir / f"{collection}-{fid}.tif"
         if not dest.exists():
-            resp = session.get(asset["href"], headers={"Authorization": f"Bearer {token}"}, timeout=(20, 180))
-            if resp.status_code == 401:
-                token = _dgt_get_token(force_refresh=True)
-                resp = session.get(asset["href"], headers={"Authorization": f"Bearer {token}"}, timeout=(20, 180))
+            resp = session.get(asset["href"], timeout=(20, 180))
+            if resp.status_code in (401, 403) or resp.content[:2] not in (b"II", b"MM"):
+                session = _dgt_session(force_refresh=True)
+                resp = session.get(asset["href"], timeout=(20, 180))
             if resp.status_code != 200 or resp.content[:2] not in (b"II", b"MM"):
                 raise sources.NoData(f"DGT CDD download failed for {dest.name} (HTTP {resp.status_code})")
             tmp = dest.with_suffix(".part")

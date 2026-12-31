@@ -331,11 +331,12 @@ def test_portugal_orthophoto_and_far_orthophoto_fallback(net):
     assert any("Far orthophoto (DGT)" in m for m in logs)
 
 
-def test_dgt_oidc_auth_code_pkce_stac_and_download(tmp_path, monkeypatch):
+def test_dgt_cookie_session_stac_pagination_and_refresh(tmp_path, monkeypatch):
+    import requests
     import tifffile
 
     monkeypatch.setattr(F, "CACHE", tmp_path)
-    monkeypatch.setattr(P, "_dgt_token_cache", {})
+    monkeypatch.setattr(P, "_dgt_session_cache", {})
     monkeypatch.setenv("DGT_USER", "rider@example.com")
     monkeypatch.setenv("DGT_PASSWORD", "secret-pw")
 
@@ -351,7 +352,8 @@ def test_dgt_oidc_auth_code_pkce_stac_and_download(tmp_path, monkeypatch):
     )
     tif_bytes = tif_buf.getvalue()
 
-    calls = []
+    download_attempts = {"tile2": 0}
+    login_count = {"n": 0}
 
     class FakeResp:
         def __init__(self, content, status_code=200, headers=None, url=""):
@@ -362,12 +364,14 @@ def test_dgt_oidc_auth_code_pkce_stac_and_download(tmp_path, monkeypatch):
             self.url = url
 
     class FakeSession:
+        def __init__(self):
+            self.headers = {}
+            self.cookies = {}
+
         def get(self, url, params=None, headers=None, allow_redirects=True, timeout=None):
-            calls.append(("GET", url, params, headers, allow_redirects))
             if url == P.PT_CDD_AUTH_URL:
                 assert params["client_id"] == "aai-oidc-dgt"
                 assert params["redirect_uri"] == "https://cdd.dgterritorio.gov.pt/auth/callback"
-                assert params["code_challenge_method"] == "S256"
                 login_html = (
                     '<html><body><form action="/realms/dgterritorio/login-actions/authenticate?tab_id=abc" method="post">'
                     '<input type="hidden" name="credentialId" value="" />'
@@ -375,47 +379,48 @@ def test_dgt_oidc_auth_code_pkce_stac_and_download(tmp_path, monkeypatch):
                     "</form></body></html>"
                 )
                 return FakeResp(login_html, url=url)
-            if url == "https://cdd.dgterritorio.gov.pt/files/MDT-2m-tile1.tif":
-                assert headers["Authorization"] == "Bearer test-access-token"
-                return FakeResp(tif_bytes)
+            if url.endswith("/download/hash1"):
+                assert not (headers and "Authorization" in headers)
+                return FakeResp(tif_bytes, url=url)
+            if url.endswith("/download/hash2"):
+                download_attempts["tile2"] += 1
+                if download_attempts["tile2"] == 1:
+                    # Simulate expired session returning HTML login page instead of TIFF bytes.
+                    return FakeResp("<html>login</html>", status_code=200, url=url)
+                return FakeResp(tif_bytes, url=url)
             raise AssertionError(f"Unexpected GET {url}")
 
         def post(self, url, data=None, json=None, headers=None, allow_redirects=True, timeout=None):
-            calls.append(("POST", url, data, json, headers, allow_redirects))
             if "login-actions/authenticate" in url:
+                assert allow_redirects is True
                 assert data["username"] == "rider@example.com"
                 assert data["password"] == "secret-pw"
-                assert allow_redirects is False
+                login_count["n"] += 1
+                self.cookies["connect.sid"] = "sess-cookie"
+                return FakeResp("ok", url="https://cdd.dgterritorio.gov.pt/auth/callback")
+            if json == {"page": 2}:
                 return FakeResp(
-                    "",
-                    status_code=302,
-                    headers={"Location": "https://cdd.dgterritorio.gov.pt/auth/callback?code=auth-code-123&state=xyz"},
-                    url=url,
+                    '{"features":[{"id":"tile2","assets":{"Data":{"href":"https://cdd.dgterritorio.gov.pt/dgt-be/v1/download/hash2"}}}]}'
                 )
-            if url == P.PT_CDD_TOKEN_URL:
-                assert data["grant_type"] == "authorization_code"
-                assert data["client_id"] == "aai-oidc-dgt"
-                assert data["code"] == "auth-code-123"
-                assert "code_verifier" in data
-                return FakeResp('{"access_token":"test-access-token"}')
             if url == P.PT_CDD_STAC_URL:
-                assert headers["Authorization"] == "Bearer test-access-token"
+                assert not (headers and "Authorization" in headers)
                 return FakeResp(
-                    json_str := '{"features":[{"id":"tile1","assets":{"data":{"type":"image/tiff","href":"https://cdd.dgterritorio.gov.pt/files/MDT-2m-tile1.tif"}}}]}'
+                    '{"features":[{"id":"tile1","assets":{"Data":{"href":"https://cdd.dgterritorio.gov.pt/dgt-be/v1/download/hash1"}}}],'
+                    '"links":[{"rel":"next","method":"POST","href":"https://cdd.dgterritorio.gov.pt/dgt-be/v1/search","body":{"page":2}}]}'
                 )
             raise AssertionError(f"Unexpected POST {url}")
 
-    monkeypatch.setattr(F, "_session", lambda: FakeSession())
+    monkeypatch.setattr(requests, "Session", FakeSession)
     logs = []
     paths = P._fetch_dgt_stac_tiles("MDT-2m", F.Box(0, 0, 100, 100), 3763, tmp_path / "pt_mdt", progress=logs.append)
-    assert len(paths) == 1 and paths[0].exists()
-    assert paths[0].read_bytes() == tif_bytes
-    assert any("DGT MDT-2m, tile 1 of 1" in m for m in logs)
+    assert len(paths) == 2 and all(p.read_bytes() == tif_bytes for p in paths)
+    assert login_count["n"] == 2  # initial login + 1 refresh after non-TIFF response on tile2
+    assert download_attempts["tile2"] == 2
+    assert any("DGT MDT-2m, tile 2 of 2" in m for m in logs)
 
 
 def test_dgt_stac_empty_logs_diagnostic_message(tmp_path, monkeypatch):
     monkeypatch.setattr(F, "CACHE", tmp_path)
-    monkeypatch.setattr(P, "_dgt_token_cache", {"access_token": "tok"})
     monkeypatch.setenv("DGT_USER", "rider@example.com")
     monkeypatch.setenv("DGT_PASSWORD", "secret-pw")
 
@@ -427,7 +432,7 @@ def test_dgt_stac_empty_logs_diagnostic_message(tmp_path, monkeypatch):
         def post(self, *a, **kw):
             return EmptyResp()
 
-    monkeypatch.setattr(F, "_session", lambda: FakeSession())
+    monkeypatch.setattr(P, "_dgt_session_cache", {"session": FakeSession()})
     logs = []
     paths = P._fetch_dgt_stac_tiles("MDT-2m", F.Box(0, 0, 100, 100), 3763, tmp_path / "pt_mdt", progress=logs.append)
     assert paths == []
