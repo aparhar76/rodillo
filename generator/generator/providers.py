@@ -13,7 +13,9 @@ import hashlib
 import io
 import json
 import math
+import os
 from abc import ABC, abstractmethod
+from pathlib import Path
 
 import numpy as np
 
@@ -42,6 +44,54 @@ FR_USAGE_MAP = {
 }
 
 
+PT_WMS_2025 = "https://cartografia.dgterritorio.gov.pt/wms/ortos2025"
+PT_WMS_2018 = "https://cartografia.dgterritorio.gov.pt/wms/ortos2018"
+PT_ORTHO_LAYER_2025 = "Ortos2025-RGB"
+PT_ORTHO_LAYER_2018 = "Ortos2018-RGB"
+PT_TERRARIUM_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+PT_CDD_STAC_URL = "https://cdd.dgterritorio.gov.pt/eoapi/stac/search"
+PT_CDD_TOKEN_URL = "https://cdd.dgterritorio.gov.pt/auth/realms/cdd/protocol/openid-connect/token"
+PT_MDT_COLLECTION = "MDT-2m"
+PT_MDS_COLLECTION = "MDS-2m"
+PT_RELIEF_CELL = 4000
+PT_FAR_ORTHO_STEP = 5.0  # stay well inside DGT Ortos2025's 1:50,000 scale threshold before downsampling to 10 m/px
+
+# Simplified WGS84 boundary polygon for Mainland Portugal (lon, lat), tracing the Spain-Portugal border accurately.
+PT_POLYGON_COORDS: list[tuple[float, float]] = [
+    (-8.88, 41.87),  # Minho river mouth
+    (-8.62, 42.03),
+    (-8.19, 42.16),  # Melgaço
+    (-7.52, 41.94),
+    (-6.90, 41.96),
+    (-6.54, 41.89),  # Bragança
+    (-6.19, 41.50),  # Miranda do Douro
+    (-6.52, 41.27),
+    (-6.93, 41.02),  # Barca d'Alva
+    (-6.83, 40.61),  # Vilar Formoso
+    (-6.85, 40.28),  # Sabugal
+    (-6.91, 39.82),  # Salvaterra do Extremo
+    (-7.22, 39.63),
+    (-7.26, 39.35),  # Marvão
+    (-7.03, 39.03),  # Campo Maior
+    (-7.17, 38.74),  # Elvas / Juromenha (west of Badajoz)
+    (-7.10, 38.22),  # Mourão
+    (-6.97, 38.13),  # Barrancos
+    (-7.25, 37.90),
+    (-7.42, 37.55),  # Mértola
+    (-7.40, 37.18),  # Guadiana river mouth / VRSA
+    (-7.92, 36.96),  # Faro / Algarve
+    (-8.99, 36.96),  # Sagres
+    (-8.90, 37.95),  # Sines
+    (-9.20, 38.45),
+    (-9.55, 38.78),  # Cabo da Roca
+    (-9.42, 39.36),  # Peniche
+    (-8.92, 40.15),  # Figueira da Foz
+    (-8.73, 41.15),  # Porto
+    (-8.88, 41.69),  # Viana do Castelo
+    (-8.88, 41.87),
+]
+
+
 class Provider(ABC):
     """Base contract implemented by each supported country."""
 
@@ -51,30 +101,47 @@ class Provider(ABC):
     lon_bounds: tuple[float, float]
     lat_bounds: tuple[float, float]
     attribution: str
+    polygon_coords: list[tuple[float, float]] | None = None
+
+    def _polygon(self):
+        if not self.polygon_coords:
+            return None
+        from shapely.geometry import Polygon
+
+        return Polygon(self.polygon_coords)
 
     def contains_point(self, lon: float, lat: float) -> bool:
-        return self.lon_bounds[0] <= lon <= self.lon_bounds[1] and self.lat_bounds[0] <= lat <= self.lat_bounds[1]
+        if not (self.lon_bounds[0] <= lon <= self.lon_bounds[1] and self.lat_bounds[0] <= lat <= self.lat_bounds[1]):
+            return False
+        poly = self._polygon()
+        if poly is None:
+            return True
+        from shapely.geometry import Point
+
+        return bool(poly.covers(Point(lon, lat)))
 
     def contains_track(self, lonlat) -> bool:
-        arr = np.asarray(lonlat)
-        lon, lat = arr[:, 0], arr[:, 1]
-        return (
-            lon.min() >= self.lon_bounds[0]
-            and lon.max() <= self.lon_bounds[1]
-            and lat.min() >= self.lat_bounds[0]
-            and lat.max() <= self.lat_bounds[1]
-        )
+        return self.fraction_inside(lonlat) >= 1.0
 
     def fraction_inside(self, lonlat) -> float:
-        arr = np.asarray(lonlat)
+        arr = np.asarray(lonlat, dtype=float)
+        if not len(arr):
+            return 0.0
         lon, lat = arr[:, 0], arr[:, 1]
-        inside = (
+        in_bbox = (
             (lon >= self.lon_bounds[0])
             & (lon <= self.lon_bounds[1])
             & (lat >= self.lat_bounds[0])
             & (lat <= self.lat_bounds[1])
         )
-        return float(inside.mean()) if len(arr) else 0.0
+        poly = self._polygon()
+        if poly is None or not in_bbox.any():
+            return float(in_bbox.mean())
+        import shapely
+
+        inside = np.zeros(len(arr), dtype=bool)
+        inside[in_bbox] = shapely.covers(poly, shapely.points(lon[in_bbox], lat[in_bbox]))
+        return float(inside.mean())
 
     def to_projected(self, lonlat) -> np.ndarray:
         from pyproj import Transformer
@@ -539,7 +606,290 @@ class FranceProvider(Provider):
         return out
 
 
+_dgt_token_cache: dict[str, str] = {}
+
+
+def decode_terrarium(rgb: np.ndarray) -> np.ndarray:
+    """Decode AWS/Mapzen Terrarium RGB PNG pixels into elevation in meters."""
+    arr = np.asarray(rgb, dtype="float32")
+    return (arr[..., 0] * 256.0 + arr[..., 1] + arr[..., 2] / 256.0) - 32768.0
+
+
+def _dgt_get_token(force_refresh: bool = False) -> str:
+    user = os.environ.get("DGT_USER", "").strip()
+    password = os.environ.get("DGT_PASSWORD", "").strip()
+    if not user or not password:
+        raise sources.NoData("DGT CDD credentials not set (DGT_USER / DGT_PASSWORD)")
+    if not force_refresh and "access_token" in _dgt_token_cache:
+        return _dgt_token_cache["access_token"]
+    r = sources._request(
+        PT_CDD_TOKEN_URL,
+        None,
+        {"grant_type": "password", "client_id": "cdd-web", "username": user, "password": password},
+    )
+    if r.status_code != 200:
+        raise sources.NoData(f"DGT CDD authentication failed (HTTP {r.status_code})")
+    token = json.loads(r.content).get("access_token")
+    if not token:
+        raise sources.NoData("DGT CDD authentication response did not include access_token")
+    _dgt_token_cache["access_token"] = token
+    return token
+
+
+def _fetch_dgt_stac_tiles(collection: str, bounds: sources.Box, crs_epsg: int, cache_dir: Path, progress=None) -> list[Path]:
+    from pyproj import Transformer
+
+    to_4326 = Transformer.from_crs(crs_epsg, 4326, always_xy=True)
+    lons, lats = to_4326.transform([bounds.x0, bounds.x1, bounds.x0, bounds.x1], [bounds.y0, bounds.y0, bounds.y1, bounds.y1])
+    bbox = [float(min(lons)), float(min(lats)), float(max(lons)), float(max(lats))]
+    token = _dgt_get_token()
+    session = sources._session()
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    r = session.post(PT_CDD_STAC_URL, json={"collections": [collection], "bbox": bbox, "limit": 100}, headers=headers, timeout=(20, 120))
+    if r.status_code == 401:
+        token = _dgt_get_token(force_refresh=True)
+        headers["Authorization"] = f"Bearer {token}"
+        r = session.post(PT_CDD_STAC_URL, json={"collections": [collection], "bbox": bbox, "limit": 100}, headers=headers, timeout=(20, 120))
+    if r.status_code != 200:
+        raise sources.NoData(f"DGT CDD STAC search failed for {collection} (HTTP {r.status_code})")
+    features = json.loads(r.content).get("features") or []
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    for i, feat in enumerate(features):
+        assets = feat.get("assets") or {}
+        asset = next(
+            (v for v in assets.values() if "tiff" in str(v.get("type", "")).lower() or str(v.get("href", "")).lower().endswith(".tif")),
+            None,
+        )
+        if not asset or not asset.get("href"):
+            continue
+        fid = str(feat.get("id") or hashlib.sha1(asset["href"].encode()).hexdigest()[:12])
+        dest = cache_dir / f"{collection}-{fid}.tif"
+        if not dest.exists():
+            resp = session.get(asset["href"], headers={"Authorization": f"Bearer {token}"}, timeout=(20, 180))
+            if resp.status_code == 401:
+                token = _dgt_get_token(force_refresh=True)
+                resp = session.get(asset["href"], headers={"Authorization": f"Bearer {token}"}, timeout=(20, 180))
+            if resp.status_code != 200 or resp.content[:2] not in (b"II", b"MM"):
+                raise sources.NoData(f"DGT CDD download failed for {dest.name} (HTTP {resp.status_code})")
+            tmp = dest.with_suffix(".part")
+            tmp.write_bytes(resp.content)
+            tmp.rename(dest)
+        paths.append(dest)
+        if progress:
+            progress(f"DGT {collection}, tile {i + 1} of {len(features)}")
+    return paths
+
+
+def _mosaic_geotiffs_to_grid(tif_paths: list[Path], bounds: sources.Box, step: float) -> np.ndarray:
+    """Mosaic georeferenced Float32 GeoTIFF tiles (south-up output) onto `bounds` at spacing `step`."""
+    import tifffile
+
+    rows = round(bounds.high / step) + 1
+    cols = round(bounds.width / step) + 1
+    out = np.full((rows, cols), np.nan, "float32")
+    for path in tif_paths:
+        with tifffile.TiffFile(path) as t:
+            pag = t.pages[0]
+            z = pag.asarray().astype("float32")
+            if z.ndim == 3:
+                z = z[..., 0]
+            if "ModelPixelScaleTag" not in pag.tags or "ModelTiepointTag" not in pag.tags:
+                continue
+            px, py = pag.tags["ModelPixelScaleTag"].value[:2]
+            _, _, _, ox, oy, _ = pag.tags["ModelTiepointTag"].value[:6]
+        z = z[::-1]
+        z = np.where(np.isfinite(z) & (z > -100.0), z, np.nan)
+        south = oy - (z.shape[0] - 0.5) * py
+        north = oy - 0.5 * py
+        west = ox + 0.5 * px
+        east = ox + (z.shape[1] - 0.5) * px
+        if east < bounds.x0 or west > bounds.x1 or north < bounds.y0 or south > bounds.y1:
+            continue
+        r0 = max(0, math.floor((south - bounds.y0) / step))
+        r1 = min(rows - 1, math.ceil((north - bounds.y0) / step))
+        c0 = max(0, math.floor((west - bounds.x0) / step))
+        c1 = min(cols - 1, math.ceil((east - bounds.x0) / step))
+        if r1 < r0 or c1 < c0:
+            continue
+        gy = bounds.y0 + np.arange(r0, r1 + 1) * step
+        gx = bounds.x0 + np.arange(c0, c1 + 1) * step
+        iy = np.clip(np.round((gy - south) / py).astype(int), 0, z.shape[0] - 1)
+        ix = np.clip(np.round((gx - west) / px).astype(int), 0, z.shape[1] - 1)
+        patch = z[np.ix_(iy, ix)]
+        dest = out[r0 : r1 + 1, c0 : c1 + 1]
+        mask = np.isfinite(patch)
+        dest[mask] = patch[mask]
+    return out
+
+
+def _fetch_terrarium_relief(bounds: sources.Box, step: float, progress=None, max_workers: int = 8) -> np.ndarray:
+    """Zero-config keyless DEM fallback using AWS/Mapzen Terrarium XYZ tiles warped from EPSG:3857 to EPSG:3763."""
+    from PIL import Image
+    from pyproj import Transformer
+    from scipy import ndimage as ndi
+
+    to_3857 = Transformer.from_crs(3763, 3857, always_xy=True)
+    to_4326 = Transformer.from_crs(3763, 4326, always_xy=True)
+    _, mid_lat = to_4326.transform((bounds.x0 + bounds.x1) / 2, (bounds.y0 + bounds.y1) / 2)
+    zoom = min(15, _choose_pm_zoom(step, float(mid_lat)))
+    origin = 20037508.342789244
+    tile_px = 256
+    span = (2.0 * origin) / (2**zoom)
+    px_res = span / tile_px
+
+    def fetch_tile(rc: tuple[int, int]):
+        r, col = rc
+        url = PT_TERRARIUM_URL.format(z=zoom, x=col, y=r)
+        b = sources._with_retries(
+            lambda: sources._fetch_bytes(url, valid=lambda raw: raw[:4] == b"\x89PNG"),
+            f"Terrarium tile z={zoom} r={r} c={col}",
+            tries=4,
+            log=progress,
+        )
+        return r, col, b
+
+    out = np.full((round(bounds.high / step) + 1, round(bounds.width / step) + 1), np.nan, "float32")
+    cells = list(bounds.grid_cells(PT_RELIEF_CELL))
+    for i, c in enumerate(cells):
+        rows = round(c.high / step) + 1
+        cols = round(c.width / step) + 1
+        cache_file = sources.CACHE / f"{sources._cache_key('pt-terrarium', [c.x0, c.y0, c.x1, c.y1, step, zoom], None)}.npy"
+        if cache_file.exists():
+            q = np.load(cache_file).astype("float32")
+            if q.shape == (rows, cols):
+                f, k = round((c.y0 - bounds.y0) / step), round((c.x0 - bounds.x0) / step)
+                out[f : f + rows, k : k + cols] = q
+                if progress:
+                    progress(f"Relief (Terrarium DEM), {i + 1} of {len(cells)} (cached)")
+                continue
+
+        xs = np.array([c.x0, c.x1, c.x0, c.x1])
+        ys = np.array([c.y0, c.y0, c.y1, c.y1])
+        mx, my = to_3857.transform(xs, ys)
+        row_min, row_max, col_min, col_max = _mercator_tile_bounds(float(mx.min()), float(my.min()), float(mx.max()), float(my.max()), zoom)
+        tiles = [(r, col) for r in range(row_min, row_max + 1) for col in range(col_min, col_max + 1)]
+        canvas = np.zeros(((row_max - row_min + 1) * tile_px, (col_max - col_min + 1) * tile_px), "float32")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for r, col, b in pool.map(fetch_tile, tiles):
+                im = Image.open(io.BytesIO(b), formats=("PNG",)).convert("RGB")
+                elev = decode_terrarium(np.asarray(im, dtype="float32"))
+                rr, cc = (r - row_min) * tile_px, (col - col_min) * tile_px
+                canvas[rr : rr + tile_px, cc : cc + tile_px] = elev
+
+        gx = np.linspace(c.x0, c.x1, cols)
+        gy = np.linspace(c.y0, c.y1, rows)  # south-up
+        X, Y = np.meshgrid(gx, gy)
+        MX, MY = to_3857.transform(X, Y)
+        grid_x0 = -origin + col_min * span
+        grid_y1 = origin - row_min * span
+        src_col = np.clip((MX - grid_x0) / px_res - 0.5, 0, canvas.shape[1] - 1)
+        src_row = np.clip((grid_y1 - MY) / px_res - 0.5, 0, canvas.shape[0] - 1)
+        q = ndi.map_coordinates(canvas, [src_row, src_col], order=1, mode="nearest").astype("float32")
+        sources.CACHE.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_suffix(".part.npy")
+        np.save(tmp, q)
+        tmp.rename(cache_file)
+        f, k = round((c.y0 - bounds.y0) / step), round((c.x0 - bounds.x0) / step)
+        out[f : f + rows, k : k + cols] = q
+        if progress:
+            progress(f"Relief (Terrarium DEM), {i + 1} of {len(cells)} ({len(tiles)} tiles)")
+    return out
+
+
+class PortugalProvider(Provider):
+    """Mainland Portugal (EPSG:3763) using DGT orthophotos and DGT MDT-2m LiDAR with keyless Terrarium DEM fallback."""
+
+    code = "pt"
+    name = "Portugal"
+    crs_epsg = 3763
+    lon_bounds = (-9.6, -6.1)
+    lat_bounds = (36.9, 42.2)
+    polygon_coords = PT_POLYGON_COORDS
+    attribution = "© OpenStreetMap contributors (ODbL) · © Direção-Geral do Território (DGT, CC BY 4.0) · Overture Maps Foundation"
+
+    def __init__(self):
+        self.used_fallback_dem = False
+
+    def relief(self, bounds: sources.Box, step: float = 5.0, progress=None) -> np.ndarray:
+        cache_dir = sources.CACHE / "pt_mdt"
+        local_tifs = sorted(cache_dir.glob("*.tif")) if cache_dir.is_dir() else []
+        has_creds = bool(os.environ.get("DGT_USER", "").strip() and os.environ.get("DGT_PASSWORD", "").strip())
+
+        if local_tifs or has_creds:
+            try:
+                tif_paths = list(local_tifs)
+                if has_creds:
+                    fetched = _fetch_dgt_stac_tiles(PT_MDT_COLLECTION, bounds, self.crs_epsg, cache_dir, progress=progress)
+                    tif_paths = sorted(set(tif_paths + fetched))
+                if tif_paths:
+                    z = _mosaic_geotiffs_to_grid(tif_paths, bounds, step)
+                    if np.isfinite(z).mean() >= 0.8:
+                        return sources.fill_holes(z, x0=bounds.x0, y0=bounds.y0, step=step)
+                    if progress:
+                        progress("DGT MDT-2m cache does not fully cover this route; falling back to Terrarium DEM...")
+            except Exception as e:
+                if progress:
+                    progress(f"DGT MDT-2m unavailable ({sources._error_summary(e)}); falling back to Terrarium DEM...")
+
+        self.used_fallback_dem = True
+        if "Elevation Tiles (AWS/Mapzen)" not in self.attribution:
+            self.attribution += " · Elevation Tiles (AWS/Mapzen)"
+        if progress:
+            progress(
+                "Using keyless Terrarium DEM fallback (set DGT_USER and DGT_PASSWORD from cdd.dgterritorio.gov.pt for 2 m DGT LiDAR)."
+            )
+        z = _fetch_terrarium_relief(bounds, step, progress=progress)
+        return sources.fill_holes(z, x0=bounds.x0, y0=bounds.y0, step=step)
+
+    def orthophoto(self, bounds: sources.Box, progress=None) -> np.ndarray:
+        return sources._fetch_map(
+            PT_WMS_2025, PT_ORTHO_LAYER_2025, bounds, 1, "image/jpeg", "the orthophoto", progress=progress, crs=f"EPSG:{self.crs_epsg}"
+        )
+
+    def far_orthophoto(self, bounds: sources.Box, progress=None) -> np.ndarray:
+        from PIL import Image
+
+        # Ortos2025 enforces a 1:50,000 scale limit: fetch 4 km cells at 5 m/px (well within scale) and downsample to 10 m/px.
+        out = np.zeros((round(bounds.high / 10), round(bounds.width / 10), 3), "uint8")
+        cells = list(bounds.grid_cells(sources.PHOTO_CELL))
+        for i, c in enumerate(cells):
+            im_hi, cached = sources._fetch_wms_cell(
+                PT_WMS_2025, PT_ORTHO_LAYER_2025, c, PT_FAR_ORTHO_STEP, "image/jpeg", "the orthophoto", progress=progress, crs=f"EPSG:{self.crs_epsg}"
+            )
+            if float(im_hi.std()) < 1.5:
+                im_hi, cached = sources._fetch_wms_cell(
+                    PT_WMS_2018, PT_ORTHO_LAYER_2018, c, PT_FAR_ORTHO_STEP, "image/jpeg", "the orthophoto", progress=progress, crs=f"EPSG:{self.crs_epsg}"
+                )
+            tw, th = round(c.width / 10), round(c.high / 10)
+            im_lo = np.asarray(Image.fromarray(im_hi[::-1]).resize((tw, th), Image.Resampling.BILINEAR), dtype="uint8")[::-1]
+            f, k = round((c.y0 - bounds.y0) / 10), round((c.x0 - bounds.x0) / 10)
+            out[f : f + th, k : k + tw] = im_lo
+            if progress:
+                progress(f"Far orthophoto (DGT), cell {i + 1} of {len(cells)}" + (" (cached)" if cached else ""))
+        return out
+
+    def house_heights(self, bounds: sources.Box, step: float = 2.5, kind: str = "buildings") -> np.ndarray:
+        if not (os.environ.get("DGT_USER", "").strip() and os.environ.get("DGT_PASSWORD", "").strip()):
+            raise sources.NoData("DGT CDD credentials not set (DGT_USER / DGT_PASSWORD)")
+        mdt_dir = sources.CACHE / "pt_mdt"
+        mds_dir = sources.CACHE / "pt_mds"
+        mdt_paths = _fetch_dgt_stac_tiles(PT_MDT_COLLECTION, bounds, self.crs_epsg, mdt_dir)
+        mds_paths = _fetch_dgt_stac_tiles(PT_MDS_COLLECTION, bounds, self.crs_epsg, mds_dir)
+        if not mdt_paths or not mds_paths:
+            raise sources.NoData("DGT CDD MDS-2m / MDT-2m tiles are not available for this area")
+        mdt = _mosaic_geotiffs_to_grid(mdt_paths, bounds, step)
+        mds = _mosaic_geotiffs_to_grid(mds_paths, bounds, step)
+        diff = np.maximum(0.0, mds - mdt)
+        valid = np.isfinite(diff) & (diff < 250.0)
+        if not valid.any():
+            raise sources.NoData("DGT CDD MDS-2m / MDT-2m height model is empty for this area")
+        out = np.where(valid, diff, 0.0).astype("float32")
+        return out[: round(bounds.high / step), : round(bounds.width / step)]
+
+
 PROVIDERS: dict[str, type[Provider]] = {
+    "pt": PortugalProvider,
     "es": SpainProvider,
     "fr": FranceProvider,
 }
@@ -552,15 +902,20 @@ def get_provider(code: str) -> Provider:
     return PROVIDERS[key]()
 
 
+def _provider_area(provider: Provider) -> float:
+    poly = provider._polygon()
+    if poly is not None:
+        return float(poly.area)
+    return (provider.lon_bounds[1] - provider.lon_bounds[0]) * (provider.lat_bounds[1] - provider.lat_bounds[0])
+
+
 def detect_provider(lonlat, country: str | None = None) -> Provider:
     """Select the active country provider from an optional override or the ride's WGS84 track."""
     if country:
         return get_provider(country)
-    full_matches = [cls() for cls in PROVIDERS.values() if cls().contains_track(lonlat)]
-    if full_matches:
-        return full_matches[0]  # Spain is first for full backwards compatibility on border overlaps
-    scored = [(cls().fraction_inside(lonlat), cls) for cls in PROVIDERS.values()]
-    scored.sort(key=lambda pair: pair[0], reverse=True)
+    scored = [(cls().fraction_inside(lonlat), _provider_area(cls()), cls) for cls in PROVIDERS.values()]
+    # Highest fraction wins; on ties (e.g., Portugal inside Spain's bbox), prefer the smaller/more specific boundary.
+    scored.sort(key=lambda t: (-t[0], t[1]))
     if scored and scored[0][0] > 0.5:
-        return scored[0][1]()
-    raise sources.NoData("This area is not in a supported country (currently Spain and France)")
+        return scored[0][2]()
+    raise sources.NoData("This area is not in a supported country (currently Spain, France and Portugal)")

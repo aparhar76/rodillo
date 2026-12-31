@@ -196,3 +196,136 @@ def test_bdtopo_buildings_mapping_and_osm_crs():
     q = F._overpass_query(bounds, crs_epsg=2154)
     # Alpe d'Huez area is around 45N, 6E
     assert "(45." in q and ",6." in q
+
+
+@pytest.mark.parametrize(
+    "lon,lat,expected",
+    [
+        # Portugal
+        (-8.629, 41.157, "pt"),  # Porto
+        (-9.139, 38.722, "pt"),  # Lisbon
+        (-9.388, 38.798, "pt"),  # Sintra
+        (-7.613, 40.322, "pt"),  # Serra da Estrela
+        (-7.788, 41.163, "pt"),  # Douro Valley (Peso da Régua)
+        (-7.930, 37.019, "pt"),  # Algarve (Faro)
+        # Spain (including border cities near Portugal)
+        (-8.720, 42.240, "es"),  # Vigo (Galicia)
+        (-8.814, 42.515, "es"),  # Cambados (Galicia)
+        (-6.970, 38.879, "es"),  # Badajoz (Extremadura)
+        (-5.984, 37.389, "es"),  # Seville (Andalusia)
+        (-6.940, 37.261, "es"),  # Huelva (Andalusia)
+        (-5.435, 43.481, "es"),  # Villaviciosa (Asturias)
+        (1.837, 41.593, "es"),  # Montserrat (Catalonia)
+        # France
+        (6.068, 45.092, "fr"),  # Alpe d'Huez
+        (6.408, 45.064, "fr"),  # Col du Galibier
+        (9.150, 42.300, "fr"),  # Corsica
+    ],
+)
+def test_detect_provider_polygon_cities(lon, lat, expected):
+    assert P.detect_provider([(lon, lat)]).code == expected
+
+
+def test_portugal_override_and_epsg_3763_roundtrip():
+    assert P.detect_provider([(-6.970, 38.879)], country="pt").code == "pt"
+    pt = P.PortugalProvider()
+    lonlat = np.array([[-9.139, 38.722], [-8.629, 41.157], [-7.613, 40.322]])
+    xy = pt.to_projected(lonlat)
+    assert xy.shape == (3, 2)
+    lon2, lat2 = pt.to_wgs84(xy)
+    assert np.allclose(lon2, lonlat[:, 0], atol=1e-5)
+    assert np.allclose(lat2, lonlat[:, 1], atol=1e-5)
+
+
+def test_decode_terrarium():
+    # Elevation 0 m => 32768 = 128*256 + 0 + 0
+    zero = np.array([[[128, 0, 0]]], dtype="uint8")
+    assert P.decode_terrarium(zero)[0, 0] == pytest.approx(0.0)
+    # Elevation 1000.5 m => 33768.5 = 131*256 + 232 + 128/256
+    elev = np.array([[[131, 232, 128]]], dtype="uint8")
+    assert P.decode_terrarium(elev)[0, 0] == pytest.approx(1000.5)
+
+
+def test_portugal_relief_terrarium_fallback_and_cache(net, monkeypatch):
+    from PIL import Image
+
+    monkeypatch.delenv("DGT_USER", raising=False)
+    monkeypatch.delenv("DGT_PASSWORD", raising=False)
+
+    def make_terrarium_png():
+        b = io.BytesIO()
+        Image.new("RGB", (256, 256), (131, 232, 128)).save(b, "PNG")  # 1000.5 m
+        return b.getvalue()
+
+    net.plan["f"] = lambda u, p, d, n: R(make_terrarium_png())
+    pt = P.PortugalProvider()
+    logs = []
+    bounds = F.Box(-80000, -100000, -79800, -99800)
+    z = pt.relief(bounds, step=5.0, progress=logs.append)
+    assert z.shape == (41, 41)
+    assert np.allclose(z, 1000.5, atol=0.1)
+    assert pt.used_fallback_dem is True
+    assert "Elevation Tiles (AWS/Mapzen)" in pt.attribution
+    assert any("keyless Terrarium DEM fallback" in m for m in logs)
+
+    # Second run hits cached .npy cell with zero network requests.
+    net.requested.clear()
+    logs.clear()
+    z2 = pt.relief(bounds, step=5.0, progress=logs.append)
+    assert z2.shape == (41, 41)
+    assert net.requested == []
+    assert any("(cached)" in m for m in logs)
+
+
+def test_portugal_relief_uses_local_dgt_mdt_geotiff_mosaic(net, monkeypatch):
+    import tifffile
+
+    monkeypatch.delenv("DGT_USER", raising=False)
+    monkeypatch.delenv("DGT_PASSWORD", raising=False)
+    mdt_dir = F.CACHE / "pt_mdt"
+    mdt_dir.mkdir(parents=True, exist_ok=True)
+    raw = np.full((10, 10), 750.0, dtype="float32")
+    raw[2, 2] = -99999.0  # nodata hole filled by fill_holes
+    raw[0, :] = 820.0  # north row -> south-up top row
+    tif_path = mdt_dir / "MDT-2m-sample.tif"
+    tifffile.imwrite(
+        tif_path,
+        raw,
+        extratags=[
+            (33550, "d", 3, (10.0, 10.0, 0.0), True),  # ModelPixelScaleTag
+            (33922, "d", 6, (0.0, 0.0, 0.0, 0.0, 100.0, 0.0), True),  # ModelTiepointTag
+        ],
+    )
+    pt = P.PortugalProvider()
+    z = pt.relief(F.Box(0, 0, 100, 100), step=10.0)
+    assert z.shape == (11, 11)
+    assert np.isfinite(z).all()
+    assert pt.used_fallback_dem is False
+    assert net.requested == []
+
+
+def test_portugal_orthophoto_and_far_orthophoto_fallback(net):
+    from PIL import Image
+
+    def make_jpg(w, h, color):
+        b = io.BytesIO()
+        Image.new("RGB", (w, h), color).save(b, "JPEG")
+        return b.getvalue()
+
+    def handle(u, p, d, n):
+        if u == P.PT_WMS_2025 and p["WIDTH"] == 800:
+            return R(make_jpg(p["WIDTH"], p["HEIGHT"], (255, 255, 255)))  # blank scale-limited frame
+        return R(make_jpg(p["WIDTH"], p["HEIGHT"], (90, 120, 70)))
+
+    net.plan["f"] = handle
+    pt = P.PortugalProvider()
+    bounds = F.Box(-80000, -100000, -76000, -96000)  # 4x4 km
+    logs = []
+    near = pt.orthophoto(bounds, progress=logs.append)
+    assert near.shape == (4000, 4000, 3)
+    assert len(list(F.CACHE.glob("*.img"))) == 1
+
+    far = pt.far_orthophoto(bounds, progress=logs.append)
+    assert far.shape == (400, 400, 3)
+    assert any(u == P.PT_WMS_2018 for u, _, _ in net.requested)
+    assert any("Far orthophoto (DGT)" in m for m in logs)
