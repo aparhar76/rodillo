@@ -20,6 +20,7 @@ import { openChunk } from '../route/container';
 import { pointAt, type Read, type Route } from '../route/route';
 import { inValley, SUN, type Commons } from '../valley/light';
 import { createMaterials, type Textures } from '../valley/materials';
+import { ROCK, ROCK_NORMAL, ROCK_VERTEX } from '../valley/rock';
 import type { Reflection } from '../valley/reflection';
 import { createVegetation } from '../valley/vegetation';
 import { Loader } from './loader';
@@ -73,6 +74,7 @@ class Background {
     heights: Uint16Array,
     color: ImageBitmap | null,
     c: Commons,
+    rock: Texture,
   ) {
     const { step, columns: n, rows: k } = route.background,
       pos = new Float32Array(n * k * 3),
@@ -123,10 +125,13 @@ class Background {
       { ...c, uShade: { value: this.light }, uSide: { value: new Vector2(route.frame.width, route.frame.high) } },
       {
         keyName: 'background',
-        uniforms: { tPhoto: { value: this.photo } },
-        fragment: 'uniform sampler2D tPhoto;',
-        color: `{ vec2 x = vWorld.xz; vec3 o = texture2D(tPhoto, x / uSide).rgb; float stored = dot(o, vec3(0.3, 0.6, 0.1)); vec4 b = texture2D(uNoise, x / 210.0);
-        diffuseColor.rgb = (mix(vec3(stored), o, 1.35) * vec3(0.86, 1.05, 0.72) + vec3(0.006, 0.016, 0.0)) * (0.8 + 0.4 * b.g); }`,
+        uniforms: { tPhoto: { value: this.photo }, tRock: { value: rock } },
+        fragment: `uniform sampler2D tPhoto;\n${ROCK}`,
+        normal: ROCK_NORMAL,
+        vertex: ROCK_VERTEX,
+        color: `{ vec2 x = vWorld.xz; vec3 o = texture2D(tPhoto, x / uSide).rgb; vec4 b = texture2D(uNoise, x / 210.0);
+        diffuseColor.rgb = livelyPhoto(o) * (0.8 + 0.4 * b.g);
+        diffuseColor.rgb = withRock(diffuseColor.rgb, o, rockiness(o, steepness(), b.b), distance(vWorld, cameraPosition), dFdx(vWorld), dFdy(vWorld)); }`,
       },
     );
     // In sectors that share points: what is behind you is not drawn.
@@ -311,7 +316,7 @@ export class World {
     const color = await createImageBitmap(new Blob([f['color.webp']! as Uint8Array<ArrayBuffer>], { type: 'image/webp' }), {
       colorSpaceConversion: 'none',
     }).catch(() => null);
-    m.background = new Background(route, new Uint16Array(f['heights.u16']!.buffer as ArrayBuffer), color, m.shared);
+    m.background = new Background(route, new Uint16Array(f['heights.u16']!.buffer as ArrayBuffer), color, m.shared, textures.rock);
     scene.add(m.background.mesh);
     return m;
   }

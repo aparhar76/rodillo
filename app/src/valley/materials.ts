@@ -1,13 +1,14 @@
 import { DoubleSide, MeshLambertMaterial, MeshStandardMaterial, type Texture } from 'three';
 import { createNumbers } from './numbers';
 import { loadTextureFile, inValley, type Commons } from './light';
+import { ROCK, ROCK_NORMAL, ROCK_VERTEX } from './rock';
 import { FUNCTIONS, VERTEX } from './facade';
 import { MIRROR, facadeUltra, type Reflection } from './reflection';
 import type { Window } from '../world/window';
 import { CROWN_GEAR, ROOF_SLOPE } from '../world/build';
 
 export type Textures = Record<
-  'asphalt' | 'asphalt_n' | 'wall' | 'wall_n' | 'moss' | 'meadow' | 'woodland' | 'roofTile' | 'plaster' | 'leaves' | 'backgrounds',
+  'asphalt' | 'asphalt_n' | 'wall' | 'wall_n' | 'moss' | 'rock' | 'meadow' | 'woodland' | 'roofTile' | 'plaster' | 'leaves' | 'backgrounds',
   Texture
 >;
 export async function loadTextures(): Promise<Textures> {
@@ -17,6 +18,7 @@ export async function loadTextures(): Promise<Textures> {
     'wall',
     'wall_n',
     'moss',
+    'rock',
     'meadow',
     'woodland',
     'roofTile',
@@ -24,7 +26,7 @@ export async function loadTextures(): Promise<Textures> {
     'leaves',
     'backgrounds',
   ] as const;
-  const t = await Promise.all(names.map((n) => loadTextureFile(n, !n.endsWith('_n'))));
+  const t = await Promise.all(names.map((n) => loadTextureFile(n, !n.endsWith('_n') && n !== 'rock')));
   return Object.fromEntries(names.map((n, i) => [n, t[i]])) as Textures;
 }
 
@@ -32,8 +34,10 @@ export function createMaterials(v: Window, c: Commons, t: Textures, /** Ultra on
   const u = (x: Record<string, Texture>) => Object.fromEntries(Object.entries(x).map(([k, value]) => [k, { value }]));
   const ground = inValley(new MeshLambertMaterial({ color: 0xffffff }), c, {
     keyName: 'ground',
-    uniforms: u({ tMeadow: t.meadow, tWoodland: t.woodland, tMoss: t.moss, tAerial: v.aerial, tMap: v.mapView }),
-    fragment: 'uniform sampler2D tMeadow, tWoodland, tMoss, tAerial, tMap;',
+    uniforms: u({ tMeadow: t.meadow, tWoodland: t.woodland, tMoss: t.moss, tRock: t.rock, tAerial: v.aerial, tMap: v.mapView }),
+    fragment: `uniform sampler2D tMeadow, tWoodland, tMoss, tAerial, tMap;\n${ROCK}`,
+    normal: ROCK_NORMAL,
+        vertex: ROCK_VERTEX,
     color: `{
       vec2 x = vWorld.xz; float d = distance(vWorld, cameraPosition);
       vec4 a = texture2D(uNoise, x / 210.0), b = texture2D(uNoise, x / 27.0), e = texture2D(uNoise, x / 5.3);
@@ -41,8 +45,11 @@ export function createMaterials(v: Window, c: Commons, t: Textures, /** Ultra on
       mat2 g = mat2(0.80, 0.60, -0.60, 0.80);
       vec3 grass = mix(texture2D(tMeadow, x / 2.3).rgb, texture2D(tMeadow, g * x / 5.7).rgb, 0.45);
       grass *= mix(vec3(0.27, 0.50, 0.18), vec3(0.42, 0.56, 0.24), smoothstep(0.3, 0.75, a.g * 0.6 + b.r * 0.5));
+      float steep = steepness(), side = smoothstep(0.22, 0.36, steep); vec3 dx = dFdx(vWorld), dy = dFdy(vWorld);
+      vec3 sheet = mix(texture2D(tWoodland, x / 2.6).rgb, texture2D(tWoodland, g * x / 6.9).rgb, 0.4);
+      if (side > 0.0) { grass = mix(grass, sideways(tMeadow, 3.1, dx, dy) * vec3(0.33, 0.52, 0.20), side); sheet = mix(sheet, sideways(tWoodland, 3.4, dx, dy), side); }
+      sheet *= vec3(0.62, 0.52, 0.42);
       vec3 bush = grass * mix(vec3(0.95, 0.80, 0.62), vec3(0.62, 0.74, 0.62), b.g);
-      vec3 sheet = mix(texture2D(tWoodland, x / 2.6).rgb, texture2D(tWoodland, g * x / 6.9).rgb, 0.4) * vec3(0.62, 0.52, 0.42);
       float mo = smoothstep(0.35, 0.65, mapView.r + (b.g - 0.5) * 0.6), pr = smoothstep(0.35, 0.65, mapView.g + (b.r - 0.5) * 0.5);
       vec3 col = mix(mix(bush, grass, pr), mix(sheet, grass * 0.55, smoothstep(0.55, 0.75, e.g)), mo);
       float dropout = 1.0 - normalize(cross(dFdx(vWorld), dFdy(vWorld))).y;
@@ -55,14 +62,20 @@ export function createMaterials(v: Window, c: Commons, t: Textures, /** Ultra on
       vec3 paving = vec3(0.235, 0.225, 0.205) * (0.70 + 0.28 * grain.a + 0.22 * e.r + 0.20 * b.g);
       vec2 slab = abs(fract(x / 3.2) - 0.5) * 3.2; paving *= 1.0 - 0.35 * smoothstep(1.575, 1.59, max(slab.x, slab.y)) * (1.0 - smoothstep(12.0, 30.0, d));
       col = mix(col, mix(paving, earth, leaves * 0.35), pavement);
-      vec3 aerial = texture2D(tAerial, x / uSide).rgb; float stored = dot(aerial, vec3(0.3, 0.6, 0.1));
-      aerial = mix(vec3(stored), aerial, 1.35) * vec3(0.86, 1.05, 0.72) * 1.0 + vec3(0.006, 0.016, 0.0);
+      vec3 photo = texture2D(tAerial, x / uSide, 4.0 * smoothstep(0.15, 0.4, steep)).rgb, aerial;
+      aerial = livelyPhoto(photo);
       col = mix(col, aerial * (0.8 + 0.4 * b.g), smoothstep(50.0, 330.0, d) * 0.86);
       // From the air the photo, at 2 m per pixel, comes out smooth: a meadow has tufts, rushes and bare patches every few meters.
       float t3 = texture2D(uNoise, g * x / 13.0).b, t1 = texture2D(uNoise, x / 3.7).g, farAway = smoothstep(22.0, 75.0, d) * (1.0 - pavement);
       float bushes = smoothstep(0.50, 0.66, t1 * 0.55 + t3 * 0.50), lightTones = smoothstep(0.55, 0.75, e.g * 0.5 + t3 * 0.55);
       col *= mix(1.0, (0.80 + 0.40 * e.r) * mix(1.0, 0.66, bushes * (1.0 - mo)), farAway); col = mix(col, col * vec3(1.28, 1.16, 0.92), lightTones * farAway * (1.0 - mo) * 0.55);
       diffuseColor.rgb = col * mix(0.80 + 0.34 * b.r, 1.0, pavement) * mix(1.0, 0.72, mo * (1.0 - smoothstep(200.0, 500.0, d)));
+      float rock = rockiness(photo, steep, b.b) * (1.0 - pavement) * (1.0 - 0.7 * mo);
+      if (rock > 0.01) { // among houses a gray slope is an embankment, not a cliff
+        vec2 o = vec2(28.0, 0.0); float town = max(max(texture2D(tMap, (x + o) / uSide).a, texture2D(tMap, (x - o) / uSide).a), max(texture2D(tMap, (x + o.yx) / uSide).a, texture2D(tMap, (x - o.yx) / uSide).a));
+        rock *= 1.0 - smoothstep(0.2, 0.6, town);
+      }
+      diffuseColor.rgb = withRock(diffuseColor.rgb, photo, rock, d, dx, dy);
     }`,
   });
 
@@ -144,10 +157,11 @@ export function createMaterials(v: Window, c: Commons, t: Textures, /** Ultra on
       float sea = 1.0 - smoothstep(0.4, 1.2, vWorld.y); diffuseColor.rgb = mix(diffuseColor.rgb, mix(vec3(0.020, 0.070, 0.085), vec3(0.045, 0.125, 0.130), n1 * 0.6 + n2 * 0.4) * (0.85 + 0.3 * n3), sea); }`,
     normal:
       'normal = normalize(normal + (texture2D(uNoise, vWorld.xz / 3.1 + vec2(uFlow * 0.05)).rgb - 0.5) * 0.35 * exp(-distance(vWorld, cameraPosition) / 45.0));',
-    final: `{ float a = max(0.0, normalize(cameraPosition - vWorld).y); vec3 sky = vec3(0.23, 0.29, 0.30); // in the valley the water mostly reflects hillside; at sea, sky
+    final: `{ float a = max(0.0, normalize(cameraPosition - vWorld).y); float gleam = texture2D(uNoise, vec2(vWorld.x + vWorld.z, vWorld.x - vWorld.z) / 19.0 + vec2(uFlow * 0.006)).b;
+      vec3 sky = mix(vec3(0.045, 0.062, 0.050), vec3(0.15, 0.19, 0.20), smoothstep(0.42, 0.72, gleam)); // in the valley the water mostly reflects hillside, with glints of sky; at sea, sky
       sky = mix(sky, vec3(0.36, 0.47, 0.55), 1.0 - smoothstep(0.4, 1.2, vWorld.y));
       // Facing the low sun, the whole river burned out to white: it glints in flashes, not like a sheet.
-      float light = dot(gl_FragColor.rgb, vec3(0.3, 0.6, 0.1)), spark = smoothstep(0.34, 0.52, texture2D(uNoise, vWorld.xz / 2.3 + vec2(uFlow * 0.03)).g * texture2D(uNoise, vWorld.zx / 37.0 - vec2(uFlow * 0.004)).r * 1.3) * exp(-distance(vWorld, cameraPosition) / 120.0); gl_FragColor.rgb *= min(1.0, (0.17 + 1.3 * spark) / max(light, 1e-3));
+      float light = dot(gl_FragColor.rgb, vec3(0.3, 0.6, 0.1)), spark = smoothstep(0.34, 0.52, texture2D(uNoise, vWorld.xz / 2.3 + vec2(uFlow * 0.03)).g * texture2D(uNoise, vWorld.zx / 37.0 - vec2(uFlow * 0.004)).r * 1.3) * exp(-distance(vWorld, cameraPosition) / 120.0); gl_FragColor.rgb *= min(1.0, (mix(0.17, 0.055, smoothstep(0.4, 1.2, vWorld.y)) + 1.3 * spark) / max(light, 1e-3));
       ${reflection ? 'vec3 r = reflect(normalize(vWorld - cameraPosition), inverseTransformDirection(normal, viewMatrix)); r.y = abs(r.y) + 0.02; sky = mix(sky, mirror(normalize(r), 1.5), uMirror);' : ''}
       gl_FragColor.rgb = mix(gl_FragColor.rgb, sky, 0.06 + 0.50 * pow(1.0 - a, 3.0)); }`,
     fragment: `uniform float uTime; \n#define uFlow uTime\n${reflection ? MIRROR : ''}`,

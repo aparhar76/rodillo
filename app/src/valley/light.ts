@@ -32,17 +32,17 @@ const v3 = (v: Vector3 | Color) => {
   const a = v.toArray();
   return `vec3(${a.map((x) => x.toFixed(4)).join(',')})`;
 };
-/** Height-based haze: dense at the valley floor, golden towards the sun and blue with your back to it. */
+/** Height-based haze: denser at the valley floor, golden only around the sun and blue everywhere else, so the ridges stay crisp. */
 const HAZE = /* glsl */ `
 const vec3 V_SOL = ${v3(SUN)};
 vec3 hazeColor(vec3 d) {
   float s = max(dot(d, V_SOL), 0.0);
-  return mix(vec3(0.40, 0.52, 0.62), vec3(0.88, 0.74, 0.52), 0.10 + 0.62 * pow(s, 3.0)) + vec3(1.0, 0.74, 0.42) * (0.20 * pow(s, 10.0) + 0.35 * pow(s, 60.0));
+  return mix(vec3(0.36, 0.51, 0.68), vec3(0.88, 0.77, 0.60), 0.04 + 0.52 * pow(s, 6.0)) + vec3(1.0, 0.74, 0.42) * (0.20 * pow(s, 10.0) + 0.35 * pow(s, 60.0));
 }
 float hazeAmount(vec3 w, float eye, float background) {
   float d = length(w), H = 65.0, k = clamp(w.y / H, -5.0, 9.0), b = exp(-clamp((eye - background) / H, 0.0, 9.0));
   float m = abs(k) > 1e-3 ? (1.0 - exp(-k)) / k : 1.0;
-  return 1.0 - exp(-max(d - 25.0, 0.0) * (b * m / 1500.0 + 1.0 / 12000.0));
+  return 1.0 - exp(-max(d - 25.0, 0.0) * (b * m / 2600.0 + 1.0 / 15000.0));
 }`;
 
 /** `uBackground`: elevation of the valley floor where the bike is, so the haze rises with it. */
@@ -200,17 +200,23 @@ export function createSky(c: Commons): Mesh {
       vertexShader:
         'varying vec3 vD; void main() { vD = position; vec4 p = projectionMatrix * vec4(mat3(viewMatrix) * position, 1.0); gl_Position = p.xyww; }',
       fragmentShader: `varying vec3 vD; uniform sampler2D uNoise; uniform float uTime; ${HAZE}
+      /* Heaps of cloud: large masses with bites taken out of them, not a veil. */
+      float heap(vec2 q) {
+        vec2 w = texture2D(uNoise, q * 0.09).rg - 0.5;
+        float mass = texture2D(uNoise, q * 0.075 + w * 0.05 + uTime * 0.0006).g, puffs = 1.0 - abs(texture2D(uNoise, q * 0.21 + w * 0.10).b * 2.0 - 1.0);
+        return mass * 0.70 + puffs * 0.13 + texture2D(uNoise, q * 0.62).b * 0.17;
+      }
       void main() {
         vec3 d = normalize(vD); float s = max(dot(d, V_SOL), 0.0), y = max(d.y, 0.0);
-        vec3 col = mix(vec3(0.50, 0.68, 0.86), vec3(0.13, 0.32, 0.66), smoothstep(0.0, 0.65, y));
+        vec3 col = mix(vec3(0.42, 0.64, 0.88), vec3(0.09, 0.26, 0.62), smoothstep(0.0, 0.55, y));
         vec2 q = d.xz / (y + 0.22);
-        vec2 w = texture2D(uNoise, q * 0.11).rg - 0.5;
-        float n = texture2D(uNoise, q * 0.10 + w * 0.12 + uTime * 0.0006).r * 0.62 + texture2D(uNoise, q * 0.34 + w * 0.2).g * 0.27 + texture2D(uNoise, q * 1.3).b * 0.11;
-        float cloud = smoothstep(0.50, 0.74, n), thick = smoothstep(0.62, 0.86, n);
-        vec3 cn = mix(vec3(0.98, 0.95, 0.90), vec3(0.74, 0.77, 0.82), thick * 0.6) + vec3(1.0, 0.76, 0.48) * pow(s, 6.0) * (1.0 - thick * 0.7) * 0.7;
-        col = mix(col, cn, cloud * 0.9 * smoothstep(0.02, 0.2, y));
+        /* The cloud a little closer to the sun tells which side is lit; overhead you see its gray belly. */
+        float n = heap(q), sunward = heap(q + normalize(V_SOL.xz) * 0.16), cloud = smoothstep(0.57, 0.68, n), thick = smoothstep(0.60, 0.80, n);
+        float lit = clamp(0.62 + (n - sunward) * 5.0 - thick * 0.35, 0.0, 1.0);
+        vec3 cn = mix(vec3(0.56, 0.63, 0.73), vec3(0.96, 0.94, 0.91), lit) + vec3(1.0, 0.80, 0.55) * pow(s, 6.0) * (1.0 - thick * 0.8) * 0.6;
+        col = mix(col, cn, cloud * 0.94 * smoothstep(0.03, 0.16, y));
         col += vec3(1.0, 0.80, 0.52) * (pow(s, 8.0) * 0.16 + pow(s, 90.0) * 0.6 + pow(s, 1400.0) * 1.6) + vec3(1.0, 0.92, 0.78) * smoothstep(0.9994, 0.9998, s) * 9.0 * (1.0 - thick);
-        col = mix(col, hazeColor(d), exp(-y * 12.0) * 0.92);
+        col = mix(col, hazeColor(d), exp(-y * 16.0) * 0.88);
         gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>

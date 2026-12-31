@@ -16,7 +16,7 @@ Downloaded by the generator on your computer. The routes you create derive from 
 
 ## Textures
 
-`app/public/tex/`, resized. All CC0, from Poly Haven: [asphalt_02](https://polyhaven.com/a/asphalt_02), [mossy_stone_wall](https://polyhaven.com/a/mossy_stone_wall), [concrete_moss](https://polyhaven.com/a/concrete_moss), [leafy_grass](https://polyhaven.com/a/leafy_grass), [leaves_forest_ground](https://polyhaven.com/a/leaves_forest_ground), [clay_roof_tiles_02](https://polyhaven.com/a/clay_roof_tiles_02) and [damaged_plaster](https://polyhaven.com/a/damaged_plaster). Leaves, branches and grass are drawn by code (`app/tools/leaves.py`).
+`app/public/tex/`, resized. All CC0, from Poly Haven: [asphalt_02](https://polyhaven.com/a/asphalt_02), [mossy_stone_wall](https://polyhaven.com/a/mossy_stone_wall), [concrete_moss](https://polyhaven.com/a/concrete_moss), [leafy_grass](https://polyhaven.com/a/leafy_grass), [leaves_forest_ground](https://polyhaven.com/a/leaves_forest_ground), [clay_roof_tiles_02](https://polyhaven.com/a/clay_roof_tiles_02) and [damaged_plaster](https://polyhaven.com/a/damaged_plaster). Leaves, branches and grass are drawn by code (`app/tools/leaves.py`), and so is the rock (`app/tools/rock.py`).
 
 The shop interiors (`backgrounds.webp`) were generated with an AI image model.
 
