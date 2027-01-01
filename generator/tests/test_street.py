@@ -152,6 +152,16 @@ def test_only_entrance_addresses_count():
     assert [(q["n"], q["p"][0]) for q in r] == [("12", 10.0), ("7", 40.0)]
 
 
+def test_doors_in_zone_31_land_in_the_area():
+    from generator.cadastre import read_doorways
+    from generator.sources import Box, to_utm
+
+    door = '<gml:featureMember><gml:Point srsName="urn:ogc:def:crs:EPSG::25831"><gml:pos>475341 4401506</gml:pos></gml:Point><AD:specification>Entrance</AD:specification><AD:designator><AD:LocatorDesignator><AD:designator>5</AD:designator>'
+    expected = to_utm([(2.712109, 39.763120)])[0]
+    r = read_doorways(door, Box(*(expected - 500), *(expected + 500)))
+    assert [q["n"] for q in r] == ["5"] and np.hypot(*(r[0]["p"] - expected)) < 1
+
+
 def test_hotel_door_takes_only_its_own_number():
     hotel, bar = {"p": [10.0, 5.0], "w": 3.0, "g": "doorway"}, {"p": [2.0, 5.0], "w": 3.0, "g": "bar"}
     r = street.number_([hotel, bar], [{"p": [12.0, 5.0], "n": "6"}, {"p": [3.0, 5.0], "n": "8"}])

@@ -37,9 +37,10 @@ export function tile(r: Route, photo: string | null, finishedOnes: readonly Save
     .map((t) => t.replace(/ /g, '\u00a0'))
     .join('   '); // each value wraps to the next line as a whole
   const n = finishedOnes.filter((g) => g.closedShut && !g.simulatedOne && g.route === r.id);
-  b.querySelector('small')!.textContent = n.length
+  const ridden = n.length
     ? tn('screens.ridden', n.length, { date: new Date(n[0]!.startPoint).toLocaleDateString(locale(), { day: 'numeric', month: 'long' }) })
     : tx('screens.notRidden');
+  b.querySelector('small')!.textContent = r.approximate ? `${ridden} · ${tx('screens.approximate')}` : ridden;
   b.addEventListener('click', open);
   return b;
 }

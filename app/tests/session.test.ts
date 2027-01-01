@@ -38,6 +38,23 @@ test('from 100 to 200 W it rises by at most 10 W per second', async () => {
   expect(sentWatts()).toEqual([110, 120, 130, 140, 150, 160, 170, 180, 190, 200]);
   expect(s.confirmed).toEqual({ kind: 'watts', value: 200 });
 });
+test('it never asks for more than the trainer can hold', async () => {
+  r.maxWatts = 250;
+  await s.connect();
+  await s.send({ kind: 'watts', value: 400 });
+  await ticks(40);
+  expect(Math.max(...sentWatts())).toBe(250);
+  expect(s.confirmed).toEqual({ kind: 'watts', value: 250 });
+});
+test('riding, the slope climbs a point per second', async () => {
+  await s.connect();
+  await s.send({ kind: 'gradient', value: 0 }, 10);
+  await s.send({ kind: 'gradient', value: 8 }, 10);
+  await ticks(4);
+  expect(s.confirmed!.value).toBeGreaterThanOrEqual(4);
+  await ticks(6);
+  expect(s.confirmed!.value).toBe(8);
+});
 test('the first target does not arrive all at once either', async () => {
   await s.connect();
   await s.send({ kind: 'watts', value: 200 });

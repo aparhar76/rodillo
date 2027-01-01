@@ -1,5 +1,5 @@
 /** Messages of the Bluetooth Fitness Machine (FTMS) profile. No Bluetooth: just bytes. */
-export const UUID = { service: 0x1826, data: 0x2ad2, control: 0x2ad9, state: 0x2ada, capabilities: 0x2acc };
+export const UUID = { service: 0x1826, data: 0x2ad2, control: 0x2ad9, state: 0x2ada, capabilities: 0x2acc, powerRange: 0x2ad8 };
 /** Last barrier: each mode's limit, which is lower, is set by `workout/`. */
 export const LIMITS = { watts: [0, 700], gradient: [-10, 16] } as const;
 
@@ -39,6 +39,12 @@ export function readState(d: DataView): Notice | null {
   if (c === 0x08 && d.byteLength >= 3) return { kind: 'watts', value: d.getInt16(1, true) };
   if (c === 0x12 && d.byteLength >= 5) return { kind: 'gradient', value: d.getInt16(3, true) / 100 };
   return null;
+}
+
+/** Most watts of 0x2AD8 (minimum, maximum and step). Undefined if it makes no sense: an odd trainer must not end up with no resistance. */
+export function readMaxWatts(d: DataView): number | undefined {
+  const w = d.byteLength >= 4 ? d.getInt16(2, true) : 0;
+  return w >= 100 ? w : undefined;
 }
 
 export type Data = { kmh?: number; rpm?: number; watts?: number; ppm?: number };

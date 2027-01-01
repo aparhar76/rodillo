@@ -101,10 +101,10 @@ test('after a dropout with a ramp requested it starts from 100 W', async () => {
   await ticks(1);
   expect(s.confirmed!.value).toBe(100);
 });
-test('a slope requested with a ramp changes by half a point per second', async () => {
+test('a slope requested with a ramp changes by one point per second', async () => {
   await s.send({ kind: 'gradient', value: 0 });
   await s.send({ kind: 'gradient', value: 3 }, 10);
-  expect([s.confirmed!.value, ...(await ticks(6))]).toEqual([0, 0.5, 1, 1.5, 2, 2.5, 3]);
+  expect([s.confirmed!.value, ...(await ticks(6))]).toEqual([0, 1, 2, 3, 3, 3, 3]);
   let before = s.confirmed!.value;
   for (let i = 0; i < 12; i++) {
     t += 1000;
@@ -112,7 +112,7 @@ test('a slope requested with a ramp changes by half a point per second', async (
     await idle();
     await s.send({ kind: 'gradient', value: 6 + (i % 5) }, 10);
     await idle();
-    expect(Math.abs(s.confirmed!.value - before)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(s.confirmed!.value - before)).toBeLessThanOrEqual(1);
     before = s.confirmed!.value;
   } // even if the goal changes every second
 });

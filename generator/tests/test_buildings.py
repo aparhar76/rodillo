@@ -51,6 +51,24 @@ def test_cadastre_floors_use_and_year_without_reference():
     assert r[0]["house"] == r[1]["house"] and "ABC" not in str([e["id"] for e in r])
 
 
+def test_municipality_in_zone_31_lands_in_the_area():
+    """As in Mallorca, which comes in EPSG:25831."""
+    p = on_frame(475341, 4401506, 10, 10)
+    part = gml("P", "ABC_part1", p, "<x:numberOfFloorsAboveGround>3</x:numberOfFloorsAboveGround>")
+    m = io.BytesIO()
+    with zipfile.ZipFile(m, "w") as z:
+        z.writestr("A.building.gml", gml("Building", "ABC", p, ""))
+        # The zone is that of each geometry, whatever the file says of its own rectangle.
+        z.writestr(
+            "A.buildingpart.gml",
+            '<gml:Envelope srsName="urn:ogc:def:crs:EPSG::4258"/>'
+            + part.replace("<gml:exterior>", '<gml:Surface srsName="urn:ogc:def:crs:EPSG::25831"><gml:exterior>'),
+        )
+    expected = sources.to_utm([(2.712109, 39.763120)])[0]  # the same corner, in degrees
+    r = cadastre.read(m.getvalue(), Box(*(expected - 500), *(expected + 500)))
+    assert len(r) == 1 and np.hypot(*(r[0]["footprint"][0] - expected)) < 2
+
+
 def test_only_municipalities_touching_the_area_are_downloaded(monkeypatch):
     e = lambda u, a, b: (
         f'<entry><link rel="enclosure" href="{u}" /><georss:polygon>{a} {b} {a} {b + 0.3} {a + 0.3} {b + 0.3} {a} {b}</georss:polygon></entry>'

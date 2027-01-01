@@ -1,5 +1,5 @@
 import { Vector3, type BufferGeometry } from 'three';
-import { hoop, Part } from './cyclist';
+import { hoop, Part } from './parts';
 
 const v = (x: number, y: number, z: number) => new Vector3(x, y, z);
 const N = {

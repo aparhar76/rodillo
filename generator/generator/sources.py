@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -90,12 +91,13 @@ class NoData(Exception):
 
 @dataclass(frozen=True)
 class Box:
-    """EPSG:25830, in meters."""
+    """In meters, in the UTM zone of `crs`: EPSG:25830 in Spain."""
 
     x0: float
     y0: float
     x1: float
     y1: float
+    crs: int = 25830
 
     @property
     def width(self):
@@ -113,23 +115,39 @@ class Box:
         """All those in the rectangle, including those the route does not pass through: requesting only those would draw the track."""
         for y in np.arange(self.y0, self.y1, side):
             for x in np.arange(self.x0, self.x1, side):
-                yield Box(float(x), float(y), float(min(x + side, self.x1)), float(min(y + side, self.y1)))
+                yield Box(float(x), float(y), float(min(x + side, self.x1)), float(min(y + side, self.y1)), self.crs)
 
 
-def to_utm(lonlat):
+def to_utm(lonlat, crs: int = 25830):
+    return np.stack(_transformer(4326, crs).transform(*np.asarray(lonlat).T), 1)
+
+
+@cache
+def _transformer(source: int, target: int):
     from pyproj import Transformer
 
-    return np.stack(Transformer.from_crs(4326, 25830, always_xy=True).transform(*np.asarray(lonlat).T), 1)
+    return Transformer.from_crs(source, target, always_xy=True)
 
 
-def rectangle_area(lonlat, margin: float) -> Box:
+def change_crs(p, source: int, target: int) -> np.ndarray:
+    """The x and y of `p` in another system: Catalonia and the Balearic Islands publish some data in UTM zone 31 (EPSG:25831)."""
+    p = np.asarray(p, float)
+    return p if source == target else np.stack(_transformer(source, target).transform(*p[:, :2].T), 1)
+
+
+def in_ign_maps(lonlat) -> bool:
+    """A rectangle: Portugal and the south of France are inside, but the IGN has nothing there."""
     lon, lat = np.asarray(lonlat).T
-    if lon.min() < -9.6 or lon.max() > 4.6 or lat.min() < 35.7 or lat.max() > 44:
+    return bool(lon.min() >= -9.6 and lon.max() <= 4.6 and lat.min() >= 35.7 and lat.max() <= 44)
+
+
+def rectangle_area(lonlat, margin: float, crs: int = 25830) -> Box:
+    if crs == 25830 and not in_ign_maps(lonlat):
         raise NoData("This area is not in the IGN maps")
-    p = to_utm(lonlat)
+    p = to_utm(lonlat, crs)
     a, b = p.min(0) - margin, p.max(0) + margin
     km = 1000
-    return Box(*(math.floor(v / km) * km for v in a), *(math.ceil(v / km) * km for v in b))
+    return Box(*(math.floor(v / km) * km for v in a), *(math.ceil(v / km) * km for v in b), crs)
 
 
 # ---------- network ----------
@@ -341,10 +359,11 @@ def _relief_cell(c: Box, step, log=None):
     )
 
 
-def businesses(bounds: Box, crs_epsg: int = 25830) -> list[dict]:
+def businesses(bounds: Box, crs_epsg: int | None = None) -> list[dict]:
     """Overture Maps bars and shops in the rectangle: name, class, location and confidence. Downloaded once and saved."""
-    key_name = "overture" if crs_epsg == 25830 else f"overture-{crs_epsg}"
-    f = CACHE / f"{_cache_key(key_name, [bounds.x0, bounds.y0, bounds.x1, bounds.y1], None)}.businesses.json"
+    crs = crs_epsg if crs_epsg is not None else getattr(bounds, "crs", 25830)
+    corners = [bounds.x0, bounds.y0, bounds.x1, bounds.y1]
+    f = CACHE / f"{_cache_key('overture', corners, None if crs == 25830 else crs)}.businesses.json"
     if f.exists():
         return json.loads(f.read_text())
 
@@ -354,7 +373,7 @@ def businesses(bounds: Box, crs_epsg: int = 25830) -> list[dict]:
 
         r = _request("https://overturemaps-us-west-2.s3.amazonaws.com/", {"list-type": "2", "prefix": "release/", "delimiter": "/"}, None)
         version = sorted(re.findall(r"<Prefix>release/([^/<]+)/</Prefix>", r.text))[-1]
-        lon, lat = Transformer.from_crs(crs_epsg, 4326, always_xy=True).transform(
+        lon, lat = Transformer.from_crs(crs, 4326, always_xy=True).transform(
             [bounds.x0, bounds.x1, bounds.x0, bounds.x1], [bounds.y0, bounds.y0, bounds.y1, bounds.y1]
         )
         c = duckdb.connect()
@@ -698,10 +717,11 @@ def lidar(bounds: Box, progress=None) -> np.ndarray:
     return _fetch_map(LIDAR, "EL.GridCoverage", bounds, 2, "image/png", "the LiDAR map", progress=progress)
 
 
-def _overpass_query(c: Box, parse_filters=FILTERS, crs_epsg: int = 25830):
+def _overpass_query(c: Box, parse_filters=FILTERS, crs_epsg: int | None = None):
     from pyproj import Transformer
 
-    lon, lat = Transformer.from_crs(crs_epsg, 4326, always_xy=True).transform([c.x0, c.x1, c.x0, c.x1], [c.y0, c.y0, c.y1, c.y1])
+    crs = crs_epsg if crs_epsg is not None else getattr(c, "crs", 25830)
+    lon, lat = Transformer.from_crs(crs, 4326, always_xy=True).transform([c.x0, c.x1, c.x0, c.x1], [c.y0, c.y0, c.y1, c.y1])
     q = f"{min(lat):.4f},{min(lon):.4f},{max(lat):.4f},{max(lon):.4f}"
     return f"[out:json][timeout:90];({''.join(f'{f}({q});' for f in parse_filters)});out body geom;"
 

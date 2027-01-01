@@ -57,7 +57,14 @@ def test_six_percent_ramp_is_felt():
 def test_cap_and_maximum_change():
     x = np.arange(0, 3000, 2.0)
     p = trainer_slope(np.interp(x, [0, 1000, 2000, 3000], [0, 0, 250, 250]))
-    assert p.max() <= 16 and np.abs(p[5:] - p[:-5]).max() <= 0.3 + 1e-6
+    assert p.max() <= 16 and np.abs(p[5:] - p[:-5]).max() <= 0.8 + 1e-6
+
+
+def test_short_climb_is_felt_while_it_lasts():
+    """150 m at 8 %: smoothed too much, it reached the trainer at half its gradient."""
+    x = np.arange(0, 2000, 2.0)
+    p = trainer_slope(np.interp(x, [0, 1000, 1150, 2000], [0, 0, 12, 12]))
+    assert p.max() > 7.5 and abs(p[450]) < 0.5
 
 
 def test_climb_ignores_noise():

@@ -34,6 +34,31 @@ export function climbProfile(r: Route, s: Pick<Climb, 'start' | 'until'>): Block
     return { start, until, y0, y1, pct: (100 * (y1 - y0)) / (until - start) };
   });
 }
+/** The whole route in pieces of even gradient, cut where it changes the most. None is shorter than a fourteenth of the route, so that its percentage fits. */
+export function gradients(r: Route): Block[] {
+  const n = Math.max(20, Math.min(600, Math.round(r.extent / CELL))),
+    m = (i: number) => (i / n) * r.extent,
+    y = Array.from({ length: n + 1 }, (_, i) => pointAt(r, m(i)).y),
+    least = Math.ceil(n / 14),
+    enough = Math.max(3, (Math.max(...y) - Math.min(...y)) * 0.03);
+  /** The point of a piece that strays the most from its straight line. */
+  const bend = (a: number, b: number) => {
+    let i = 0,
+      d = enough;
+    for (let k = a + least; k <= b - least; k++) {
+      const e = Math.abs(y[k]! - y[a]! - ((y[b]! - y[a]!) * (k - a)) / (b - a));
+      if (e > d) [i, d] = [k, e];
+    }
+    return { a, b, i };
+  };
+  const pieces = [bend(0, n)];
+  for (let k = 0; k < pieces.length; ) {
+    const { a, b, i } = pieces[k]!;
+    if (i) pieces.splice(k, 1, bend(a, i), bend(i, b));
+    else k++;
+  }
+  return pieces.map(({ a, b }) => ({ start: m(a), until: m(b), y0: y[a]!, y1: y[b]!, pct: (100 * (y[b]! - y[a]!)) / (m(b) - m(a)) }));
+}
 /** In the kilometer before, what is coming. The last 30 m already count as the climb. */
 export const climbNotice = (s: readonly Climb[], m: number): string => {
   const q = s.find((x) => x.start - m > 30 && x.start - m <= 1000);

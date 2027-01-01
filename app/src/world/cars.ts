@@ -63,6 +63,19 @@ export function pick(cards: readonly Pick<Card, 'name'>[], k: number, free: numb
   return { model, color: large ? PALETTE[0]! : PALETTE[(k * 104729 + 13) % PALETTE.length]! };
 }
 
+/** Height of the front and rear license plates and how far the rear one is from the middle, as `tools/cars.py` put them. */
+const PLATES: Record<string, readonly [number, number, number]> = {
+  supermini: [0.46, 0.77, 0],
+  threeDoor: [0.41, 0.32, 0],
+  small: [0.49, 0.73, 0],
+  hatchback: [0.47, 0.79, 0],
+  sedan: [0.44, 0.68, 0],
+  suv: [0.42, 0.82, 0],
+  wagon: [0.45, 0.77, 0],
+  minivan: [0.44, 0.8, 0],
+  van: [0.39, 0.61, -0.35],
+};
+
 type P2 = readonly [number, number];
 const inside = (p: readonly P2[], x: number, z: number): boolean => {
   let yes = false;
@@ -155,15 +168,26 @@ export function axles(g: BufferGeometry): [number, number] {
   for (let i = 0; i < p.count; i++) if (p.getY(i) < 0.03) v[p.getZ(i) < 0 ? 0 : 1].push(p.getZ(i));
   return v.map((q) => q.sort((a, b) => a - b)[q.length >> 1] ?? 99) as [number, number];
 }
-function material(c: Commons, photo: Texture, reflection: Reflection | null, wheels: [number, number] = [99, 99]): Material {
+function material(
+  c: Commons,
+  photo: Texture,
+  reflection: Reflection | null,
+  wheels: [number, number] = [99, 99],
+  /** Blank ones: the painted ones are Spanish. */ plates: readonly [number, number, number] = [-9, -9, 0],
+): Material {
   const m = inValley(new MeshLambertMaterial(), c, {
     keyName: reflection ? 'car-ultra' : 'car',
-    uniforms: { tCar: { value: photo }, uAxles: { value: new Vector2(...wheels) }, ...reflection?.uniforms },
+    uniforms: {
+      tCar: { value: photo },
+      uAxles: { value: new Vector2(...wheels) },
+      uPlates: { value: new Vector3(...plates) },
+      ...reflection?.uniforms,
+    },
     vertex: [
       'attribute vec2 aUv; attribute float aClass; attribute vec3 aTint; varying vec2 vUvC; varying float vClass; varying vec3 vTint, vNorC, vLoc; varying float vSpin;',
       'vUvC = aUv; vClass = aClass; vSpin = step(3.0, aTint.r); vTint = aTint - 4.0 * vSpin; vLoc = position; vNorC = mat3(modelMatrix) * mat3(instanceMatrix) * normal;',
     ],
-    fragment: `uniform sampler2D tCar; uniform vec2 uAxles; varying vec2 vUvC; varying float vClass; varying vec3 vTint, vNorC, vLoc; varying float vSpin;${reflection ? MIRROR : ''}
+    fragment: `uniform sampler2D tCar; uniform vec2 uAxles; uniform vec3 uPlates; varying vec2 vUvC; varying float vClass; varying vec3 vTint, vNorC, vLoc; varying float vSpin;${reflection ? MIRROR : ''}
       // What is seen in the bodywork when there's no real reflection: sky above, hillsides on the horizon and asphalt below.
       vec3 surroundings(vec3 r) { vec3 sky = mix(vec3(0.56, 0.64, 0.72), vec3(0.20, 0.30, 0.44), smoothstep(0.0, 0.75, r.y)); vec2 q = r.xz / (max(r.y, 0.0) + 0.35);
         sky = mix(sky, vec3(0.80, 0.80, 0.78), 0.75 * smoothstep(0.46, 0.68, texture2D(uNoise, q * 0.13).r * 0.7 + texture2D(uNoise, q * 0.4).g * 0.3));
@@ -172,7 +196,9 @@ function material(c: Commons, photo: Texture, reflection: Reflection | null, whe
     color: `vec4 fCar = texture2D(tCar, vUvC);
       // When moving the spokes aren't seen: the rim is a blurred disc.
       if (vSpin > 0.5) { float q = min(distance(vLoc.zy, vec2(uAxles.x, 0.3)), distance(vLoc.zy, vec2(uAxles.y, 0.3))); fCar = mix(fCar, vec4(vec3(0.15 + 0.05 * sin(q * 70.0)), 0.0), (1.0 - smoothstep(0.17, 0.215, q)) * step(0.5, abs(vLoc.x))); }
-      diffuseColor.rgb = fCar.rgb * mix(vec3(1.0), vTint / 0.604, clamp(fCar.a * 2.0 - 1.0, 0.0, 1.0));`,
+      diffuseColor.rgb = fCar.rgb * mix(vec3(1.0), vTint / 0.604, clamp(fCar.a * 2.0 - 1.0, 0.0, 1.0));
+      { float back = step(0.0, vLoc.z); vec2 q = abs(vec2(vLoc.x - back * uPlates.z, vLoc.y - mix(uPlates.x, uPlates.y, back)));
+        if (q.x < 0.258 && q.y < 0.053 && abs(vLoc.z) > 1.5) diffuseColor.rgb = vec3(0.62) * (1.0 - 0.6 * step(0.247, q.x) - 0.6 * step(0.044, q.y) * step(q.x, 0.247)); }`,
     final: `if (vClass > 0.5) { vec3 V = normalize(vWorld - cameraPosition), N = normalize(vNorC), R = reflect(V, N); float friction = pow(1.0 - max(-dot(V, N), 0.0), 5.0);
         bool glass = vClass > 1.5 && vClass < 2.5, metal = vClass > 2.5; float f = glass ? 0.075 + 0.80 * friction : metal ? 0.10 + 0.40 * friction : 0.045 + 0.60 * friction; vec3 e = surroundings(R);
         ${reflection ? '{ vec3 s = mirror(R, glass ? 0.5 : metal ? 3.0 : 1.5); s = mix(s, vec3(dot(s, vec3(0.3, 0.6, 0.1))), glass ? 0.45 : 0.15); e = mix(e, s, uMirror); } // the glass is tinted: it cools less than the sky' : ''}
@@ -215,10 +241,17 @@ export class Cars {
     private models: Models,
     private c: Commons,
     reflection: Reflection | null,
+    /** Without the Spanish license plates. */ abroad = false,
   ) {
     this.group.name = 'cars';
     this.materials = [...models.photos, models.far].map((f, i) =>
-      material(c, f, reflection, models.meshes[i] && axles(models.meshes[i]![0]!)),
+      material(
+        c,
+        f,
+        reflection,
+        models.meshes[i] && axles(models.meshes[i]![0]!),
+        abroad ? PLATES[models.cards[i]?.name ?? ''] : undefined,
+      ),
     );
     const latest = this.materials.length - 1;
     this.parts = models.meshes.map((n, i) => n.map((g, k) => this.part(g, this.materials[k === 2 ? latest : i]!, this.fits)));

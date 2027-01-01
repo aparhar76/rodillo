@@ -1,14 +1,17 @@
 /** Goes through all the chunks of whatever real routes are in public/routes/. Without them it's skipped. */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { beforeAll, describe, expect, test } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { earthRoutes, folder } from './realRoutes';
 import { openIndex, openChunk, takeOut } from '../src/route/container';
 import { TREE, buildChunk, splice, corner, flatten, reader, type SceneObjects, type ChunkParts } from '../src/world/build';
 import { house, Houses } from '../src/world/houses';
 import { Traffic } from '../src/world/traffic';
 import { FIELDS, mountRoute, type Meta, type Route } from '../src/route/route';
 
-const folder = new URL('../public/routes/', import.meta.url),
-  routes = existsSync(folder) ? readdirSync(folder).filter((f) => f.endsWith('.route')) : [];
+// The longest routes take over half a minute on a busy Mac: what is checked here is the scenery, not the speed.
+vi.setConfig({ testTimeout: 120_000 });
+
+const routes = earthRoutes;
 describe.skipIf(!routes.length).each(routes.length ? routes : ['none'])('real route %s', (fileName) => {
   let r: Route;
   const t = new Map<string, { o: SceneObjects; p: ChunkParts; l: ReturnType<typeof reader>; heights: Uint16Array }>();
@@ -35,6 +38,7 @@ describe.skipIf(!routes.length).each(routes.length ? routes : ['none'])('real ro
       t.set(k, { o, p: buildChunk(d), l: reader(d), heights });
     }
   }, 60_000);
+  afterAll(() => t.clear()); // a dozen routes at once do not fit in memory
 
   test('nobody on the road is removed in plain sight', () => {
     for (const kmh of [22, 30]) {
@@ -238,7 +242,7 @@ describe.skipIf(!routes.length).each(routes.length ? routes : ['none'])('real ro
             )
               badOnes.add(`${c.t} en ${k} ${c.p[0].toFixed(0)},${c.p[2].toFixed(0)}`);
     expect([...badOnes].slice(0, 10), `${badOnes.size}`).toEqual([]);
-  }, 30_000);
+  });
   test('no house in the middle of the roadway', () => {
     const badOnes = new Set<string>();
     const inside = (pl: [number, number][], x: number, z: number) => {
@@ -260,7 +264,7 @@ describe.skipIf(!routes.length).each(routes.length ? routes : ['none'])('real ro
         )
           badOnes.add(`${e.id} en el m ${((i / FIELDS) * r.step).toFixed(0)}`);
     expect([...badOnes]).toEqual([]);
-  }, 30_000);
+  });
   test('no house rises higher than its floor count says', () => {
     const badOnes: string[] = [];
     for (const [k, { o, l }] of t) {

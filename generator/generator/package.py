@@ -11,7 +11,7 @@ from scipy.spatial import cKDTree
 from . import edges, street, container, buildings, species, railway, street_furniture
 from .asphalt import WaterSheet, Surface
 from .sources import ATTRIBUTION
-from .profile import sample_grid, climb
+from .profile import sample_grid, climb, trainer_slope
 from .terrain import BUILT_UP
 from .road_trace import STEP, _s
 
@@ -993,6 +993,7 @@ def mount(
         "id": id,
         "name": name,
         "attribution": layers.get("attribution") or ATTRIBUTION,
+        **({"approximate": True} if layers.get("approximate") else {}),
         "extent": round(road_trace.extent, 1),
         "climbGain": round(climb(centerline3d[:, 2])),
         "frame": {"width": A, "high": H, "side": SIDE},
@@ -1033,7 +1034,23 @@ def set_cover(route, image, width=1440):
     b = io.BytesIO()
     im.save(b, "WEBP", quality=82, method=6)
     p = {**container.read(route.read_bytes()), "cover.webp": b.getvalue()}
-    portion = route.with_suffix(".part")
-    portion.write_bytes(container.write(p))
-    portion.rename(route)
+    _replace(route, p)
     return len(b.getvalue())
+
+
+def renew_slope(route) -> bool:
+    """Recomputes the trainer gradient from the elevation the route already carries. Circuits are left alone: theirs is exact."""
+    p = container.read(route.read_bytes())
+    meta = json.loads(p["route.json"])
+    if meta.get("world") or meta["id"] == "testcircuit":
+        return False
+    c = np.frombuffer(p["centerline.f32"], "<f4").reshape(-1, 5).copy()
+    c[:, 3] = trainer_slope(c[:, 1], meta["step"])
+    _replace(route, {**p, "centerline.f32": c.tobytes()})
+    return True
+
+
+def _replace(route, parts):
+    portion = route.with_suffix(".part")
+    portion.write_bytes(container.write(parts))
+    portion.rename(route)

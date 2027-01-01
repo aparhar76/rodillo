@@ -193,6 +193,24 @@ def test_cover_is_set_and_replaced(tmp_path):
     assert g > 150 > r and p == container.read(b)
 
 
+def test_gradient_of_a_finished_route_is_renewed_and_nothing_else(tmp_path):
+    x = np.arange(0, 2000, 2.0)
+    y = np.interp(x, [0, 1000, 1150, 2000], [0, 0, 12, 12])
+    c = np.c_[x, y, x, np.full(len(x), 9.0), np.full(len(x), 6.0)].astype("<f4")
+    meta = {"id": "abc", "step": 2.0}
+    parts = {"route.json": json.dumps(meta).encode(), "centerline.f32": c.tobytes(), "t/0_0": b"chunk"}
+    f = tmp_path / "abc.route"
+    f.write_bytes(container.write(parts))
+    assert package.renew_slope(f)
+    p = container.read(f.read_bytes())
+    d = np.frombuffer(p["centerline.f32"], "<f4").reshape(-1, 5)
+    assert np.allclose(d[:, 3], trainer_slope(y), atol=0.01) and np.array_equal(d[:, [0, 1, 2, 4]], c[:, [0, 1, 2, 4]])
+    assert p["t/0_0"] == b"chunk" and p["route.json"] == parts["route.json"]
+    for other in ({"id": "testcircuit"}, {"id": "abc", "world": {"kind": "space"}}):
+        f.write_bytes(before := container.write({**parts, "route.json": json.dumps({**meta, **other}).encode()}))
+        assert not package.renew_slope(f) and f.read_bytes() == before
+
+
 def test_measured_wall_does_not_cut_the_adjacent_bike_lane():
     from generator.package import outside_crossing
 

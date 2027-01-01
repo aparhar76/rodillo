@@ -1,6 +1,33 @@
 import type { Pose } from './cyclist';
 
 export type Effort = { kmh: number; watts: number; rpm: number; /** % */ gradient: number; ftp: number };
+/** How a road rider gets out of the wind. Up to 34 km/h, on the hoods; from there to 40 the elbows bend and the chest comes down;
+ *  at 40, hands to the drops with a flat back; and with nothing left to pedal, from 50 on, a tuck with the cranks level, always sitting on the saddle.
+ *  Every change has its margin back and a minimum of seconds, so that a speed around the limit doesn't move the rider up and down. */
+export const SPEEDS = { bends: 34, drops: 40, backUp: 36.5, tuck: 50, untuck: 45 };
+export class Crouch {
+  private drops = false;
+  private tuck = false;
+  private since = Infinity;
+  private coasts = 0;
+  release(): void {
+    this.drops = this.tuck = false;
+    this.since = Infinity;
+    this.coasts = 0;
+  }
+  /** `hard`: pushing over the threshold, which also lowers the chest. `aero`: 0 on the hoods, 0.5 low on the hoods, 1 on the drops. */
+  watch(kmh: number, pedals: boolean, dt: number, hard = false): { aero: number; tuck: number } {
+    this.since += dt;
+    this.coasts = pedals ? 0 : this.coasts + dt;
+    if (this.since > 5 && (this.drops ? kmh < SPEEDS.backUp : kmh >= SPEEDS.drops)) {
+      this.drops = !this.drops;
+      this.since = 0;
+    }
+    this.tuck = this.drops && this.coasts > 1.2 && kmh >= (this.tuck ? SPEEDS.untuck : SPEEDS.tuck);
+    const bends = Math.min(1, Math.max(0, (kmh - SPEEDS.bends) / (SPEEDS.drops - 1 - SPEEDS.bends)));
+    return { aero: this.drops ? 1 : 0.5 * Math.max(bends, hard && kmh >= 28 ? 1 : 0), tuck: this.tuck ? 1 : 0 };
+  }
+}
 /** When to stand up and when to sit down. With different margins to get in and out, and a minimum number of seconds: each watt spike can't move the rider up and down. */
 export class Posture {
   private w = 0;
@@ -9,14 +36,15 @@ export class Posture {
   private rest = -Infinity;
   private waiting = 0;
   private foot = false;
-  private aero = false;
-  private fromAero = -Infinity;
+  private crouch = new Crouch();
+  private pushes = false;
   /** On pause everything is forgotten: on resuming it may be at another kilometer. */
   release(): Pose {
     this.w = this.waiting = 0;
-    this.foot = this.aero = false;
-    this.fromAero = this.rest = -Infinity;
-    return { foot: 0, aero: 0 };
+    this.foot = this.pushes = false;
+    this.rest = -Infinity;
+    this.crouch.release();
+    return { foot: 0, aero: 0, tuck: 0 };
   }
   watch(e: Effort, dt: number): Pose {
     this.clock += dt;
@@ -40,17 +68,9 @@ export class Posture {
         this.waiting = 0;
       }
     }
-    const fast = (k: number) => e.kmh >= 36 * k || (e.kmh >= 28 * k && x >= 1.12 * k);
-    if (this.aero) {
-      if (t - this.fromAero > 6 && !fast(0.9)) {
-        this.aero = false;
-        this.fromAero = t;
-      }
-    } else if (fast(1) && t - this.fromAero > 6) {
-      this.aero = true;
-      this.fromAero = t;
-    }
-    return { foot: this.foot ? 1 : 0, aero: this.aero && !this.foot ? 1 : 0 };
+    this.pushes = x >= (this.pushes ? 1 : 1.12);
+    const low = this.crouch.watch(e.kmh, pedals, dt, this.pushes);
+    return this.foot ? { foot: 1, aero: 0, tuck: 0 } : { foot: 0, ...low };
   }
 }
 /** When to raise the fist: on topping out one of the route's climbs while pedaling, and on leaving the ghost behind. Once each. */

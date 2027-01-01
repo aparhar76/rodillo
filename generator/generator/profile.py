@@ -5,13 +5,13 @@ from scipy import ndimage as ndi
 
 from .road_trace import STEP, RoadTrace, _s
 
-VISUAL_SMOOTHING, TRAINER_SMOOTHING = 40.0, 75.0  # m of smoothing
+VISUAL_SMOOTHING, TRAINER_SMOOTHING = 40.0, 30.0  # m of smoothing
 MU = 1.33e6  # profile stiffness: lets through half of a 210 m wave, like the pilot's 40 m Gaussian
 CAP = 16.0  # %
 BRIDGE_CLEARANCE = 5.3  # m between the lower roadway and the upper one
 SELF_CLEARANCE = 4.6  # the same when the route passes over itself: both give way, and less, because it is ridden
 RELEASE_DISTANCE = 110.0  # m of route on each side over which it lets go of the terrain
-MAX_CHANGE = 0.3 / 10  # points per meter
+MAX_CHANGE = 0.8 / 10  # points per meter: half a point per second at 25 km/h
 ALLEY_TYPES = {
     "pedestrian",
     "living_street",

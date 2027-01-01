@@ -1,6 +1,7 @@
 /** Our own line symbols, in the manner of the system ones. SF Symbols can't be used outside Apple's APIs. */
 const T: Record<string, string> = {
   behind: '<path d="M15 4l-8 8 8 8"/>',
+  previousBlock: '<path d="M6.500 5.500v13" stroke-width="3"/><path d="M18.500 5.500v13L9.500 12z" fill="currentColor"/>',
   goesOn: '<path d="M9 5l7 7-7 7"/>',
   pause: '<path d="M8.5 5v14M15.5 5v14" stroke-width="4"/>',
   cameraRig:

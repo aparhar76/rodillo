@@ -45,6 +45,8 @@ test('the card writes the name as text and counts only its real sessions', () =>
   expect(t.textContent).toContain('1,248\u00a0m\u00a0of\u00a0climbing');
   expect(t.textContent).toContain('Ridden 2 times, last on December 24');
   expect(tile(route(), null, [], () => {}).textContent).toContain('Not ridden yet');
+  expect(tile(route(), null, [], () => {}).textContent).not.toContain('Approximate');
+  expect(tile(route({ approximate: true }), null, [], () => {}).textContent).toContain('Not ridden yet · Approximate scenery');
   setLang('es');
   const e = tile(route({ climbGain: 1248 }), null, s, () => {});
   setLang('en');

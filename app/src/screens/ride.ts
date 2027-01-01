@@ -46,7 +46,7 @@ export const mountRiding: Mount = (root, goBack, goTo) => {
     <section class="centre" hidden><p class="num"></p><h2></h2><p class="because"></p><div><button class="primary" data-m="summary">${tx('screens.seeSummary')}</button></div></section>
     <section class="pause" role="dialog" aria-label="${tx('screens.pause')}" hidden></section>
     <button class="round fixes" data-m="pause" aria-label="${tx('screens.pause')}">${icon('pause')}</button>
-    <nav class="remotes"><div class="dial"><button data-m="minusSign" aria-label="${tx('screens.less')}">${icon('minusSign')}</button><b data-d="intensity"></b><button data-m="plusSign" aria-label="${tx('screens.more')}">${icon('plusSign')}</button></div><button class="width" data-m="phase">${tx('screens.skipWarmUp')}</button><button class="width" data-m="free" hidden></button><div class="trio"><button data-m="view"></button><button class="height" data-m="height" hidden></button><button data-m="sound"></button><button data-m="only"></button></div></nav>
+    <nav class="remotes"><div class="dial"><button data-m="minusSign" aria-label="${tx('screens.less')}">${icon('minusSign')}</button><b data-d="intensity"></b><button data-m="plusSign" aria-label="${tx('screens.more')}">${icon('plusSign')}</button></div><button class="skipBack" data-m="previous" aria-label="${tx('screens.previousBlock')}" hidden>${icon('previousBlock')}</button><button class="width" data-m="phase">${tx('screens.skipWarmUp')}</button><button class="width" data-m="free" hidden></button><div class="trio"><button data-m="view"></button><button class="height" data-m="height" hidden></button><button data-m="sound"></button><button data-m="only"></button></div></nav>
     <p class="waiting" role="status">${tx('screens.preparing')}</p></main>`;
   const $ = <T extends HTMLElement>(q: string) => root.querySelector<T>(q)!,
     main = $('main'),
@@ -268,6 +268,10 @@ export const mountRiding: Mount = (root, goBack, goTo) => {
   al('minusSign', () => move(-1));
   al('plusSign', () => move(1));
   al('free', alternate);
+  al('previous', () => {
+    x?.previousBlock();
+    settled = 0;
+  });
   al('phase', () => {
     if (x?.phase === 'route') {
       had ||= !!x.step;
@@ -361,6 +365,7 @@ export const mountRiding: Mount = (root, goBack, goTo) => {
 
     const block = x.phase === 'route' ? x.step : null;
     intervals();
+    $('[data-m=previous]').hidden = x.phase !== 'route' || !x.canGoBack;
     $('[data-m=phase]').hidden = x.phase === 'route' && !block;
     const other = x.phase === 'route' ? otherMode() : null;
     $('[data-m=free]').hidden = !other;

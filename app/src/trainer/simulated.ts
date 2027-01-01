@@ -8,6 +8,7 @@ export class Simulated implements Trainer {
   hush = false;
   absent = false;
   pedaling = true;
+  maxWatts: number | undefined;
   tries = 0;
   hang = false;
   muted = false;

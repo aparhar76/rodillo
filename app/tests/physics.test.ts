@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { Journey } from '../src/workout/journey';
 import { sentSegments } from '../src/workout/target';
 import { Session } from '../src/trainer/trainer';
@@ -8,6 +8,7 @@ import { advanceBy, calibrate, durationText, actualWatts, type Body } from '../s
 import { openIndex, takeOut } from '../src/route/container';
 import { mountRoute, type Meta } from '../src/route/route';
 import { route } from './madeUp';
+import { poweredRoutes, folder } from './realRoutes';
 
 const C: Body = { mass: 80, dragArea: 0.32 },
   behindOf = (s: number, w: number, p: number, v = 0, dt = 0.033) => {
@@ -59,8 +60,7 @@ test('calibrating recovers the resistance the route was built with', () => {
   expect(calibrate(r, 80)).toEqual({ dragArea: 0.7, limit: true });
   expect(calibrate({ ...r, real: null }, 80)).toEqual({ dragArea: 0.32, limit: false });
 });
-const folder = new URL('../public/routes/', import.meta.url),
-  routes = existsSync(folder) ? readdirSync(folder).filter((f) => f.endsWith('.route')) : [];
+const routes = poweredRoutes;
 describe.skipIf(!routes.length).each(routes.length ? routes : ['none'])('real route %s', (fileName) => {
   test("with the ride's watts it takes as long as it did on the road", async () => {
     const f = new Blob([readFileSync(new URL(fileName, folder))]),

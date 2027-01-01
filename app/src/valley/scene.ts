@@ -15,6 +15,7 @@ import {
 } from 'three';
 import { loadCars } from '../world/cars';
 import { World } from '../world/world';
+import { emptyLife, SpaceWorld } from '../space/world';
 import { lane, pointAt, type Read, type Route } from '../route/route';
 import { createAmbience } from './ambience';
 import { WITH_MARK, shadowFrame, clearUp, Drone, levelOut } from './camera';
@@ -26,7 +27,7 @@ import { createWind, force } from './wind';
 import { createLife } from './life';
 import { Horn, withRadar, Radar } from './radar';
 import { createRoadSigns } from './roadSigns';
-import { createSky, createNoise, LUZ, SUN } from './light';
+import { createSky, createNoise, LUZ, setTones, SPACE_LIGHT, SUN } from './light';
 import { loadTextures } from './materials';
 import { createMinimap } from './minimap';
 import { STAIRS, type Level } from '../metrics/quality';
@@ -45,8 +46,8 @@ export type Motion = {
   /** For the posture: watts and FTP. */ effort?: { watts: number; ftp: number } | null;
 };
 export interface SceneView {
-  world: World;
-  life: ReturnType<typeof createLife>;
+  world: World | SpaceWorld;
+  life: ReturnType<typeof createLife> | ReturnType<typeof emptyLife>;
   cameraRig: PerspectiveCamera;
   place(x: Motion): void;
   draw(): { calls: number; triangles: number };
@@ -118,61 +119,80 @@ async function mount(
     broken = true;
     console.error(gl.getProgramInfoLog(program), gl.getShaderInfoLog(v), gl.getShaderInfoLog(f));
   };
+  const light = route.world ? SPACE_LIGHT : LUZ;
+  setTones(light);
   renderer.toneMapping = CustomToneMapping;
-  renderer.toneMappingExposure = 1.2;
+  renderer.toneMappingExposure = light.exposure;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = PCFShadowMap;
   let level = op.level ?? STAIRS[0]!,
     scale = op.sharpness ?? level.sharpness;
   const scene = new Scene(),
     cameraRig = new PerspectiveCamera(58, 1, 0.12, 9000);
-  const sun = new DirectionalLight(LUZ.sun, 5.2);
+  const sun = new DirectionalLight(light.sun, light.sunStrength);
   sun.castShadow = true;
   sun.shadow.mapSize.set(level.shadow.points, level.shadow.points);
   sun.shadow.normalBias = 0.06;
   sun.shadow.bias = -0.0004;
   sun.shadow.radius = 2;
   Object.assign(sun.shadow.camera, { left: -42, right: 42, top: 42, bottom: -42, near: 1, far: 320 });
-  scene.add(new HemisphereLight(LUZ.sky, LUZ.ground, 2.3), sun, sun.target);
+  if (!route.world) scene.add(new HemisphereLight(LUZ.sky, LUZ.ground, LUZ.skyStrength));
+  scene.add(sun, sun.target);
+  let resized = () => {};
   const measure = () => {
     renderer.setPixelRatio(Math.min(scale, devicePixelRatio));
     renderer.setSize(innerWidth, innerHeight, false);
     cameraRig.aspect = innerWidth / innerHeight;
     cameraRig.updateProjectionMatrix();
+    resized();
   };
   addEventListener('resize', measure);
   leftovers.push(() => removeEventListener('resize', measure));
   measure();
   const shared = { uBackground: { value: pointAt(route, op.start ?? 0).y }, uNoise: { value: createNoise() }, uTime: { value: 0 } };
-  const [textures, cars] = await Promise.all([loadTextures(), loadCars()]),
-    reflection = level.ultra ? createReflection(renderer) : null;
-  if (reflection) {
-    leftovers.push(() => reflection.closeUp());
-    Object.values(textures).forEach((t) => {
-      t.anisotropy = 16;
-    });
-  }
-  goesOn();
-  const world = await World.open(route, read, renderer, scene, textures, shared, cars, reflection);
+  const reflection = level.ultra && !route.world ? createReflection(renderer) : null;
+  const onEarth = async () => {
+    const [textures, cars] = await Promise.all([loadTextures(), loadCars()]);
+    if (reflection) {
+      leftovers.push(() => reflection.closeUp());
+      Object.values(textures).forEach((t) => {
+        t.anisotropy = 16;
+      });
+    }
+    goesOn();
+    return World.open(route, read, renderer, scene, textures, shared, cars, reflection);
+  };
+  const space = route.world ? new SpaceWorld(route, renderer, scene, shared, sun, (what) => ambience.toy(what)) : null,
+    earth = space ? null : await onEarth(),
+    world: World | SpaceWorld = space ?? earth!;
   world.cars.reach(carDetail(level));
+  if (space) resized = () => space.resize();
   leftovers.push(() => world.closeUp());
   goesOn();
-  const cyclist = createCyclist(world.shared, false, JERSEYS[readJersey()].clothing),
+  const cyclist = createCyclist(world.shared, false, JERSEYS[readJersey()].clothing, space?.rim),
     achievements = new Achievements(climbList(route).map((q) => q.until));
-  scene.add(cyclist.group, createSky(world.shared));
+  scene.add(cyclist.group);
+  if (space) space.reflect(cyclist.group);
+  else scene.add(createSky(world.shared));
   const focusArea = new Vector3(),
-    noReflection = () => [cyclist.group, world.vegetation.group, roadSigns.group, ...(other ? [other.group] : []), ...life.noReflection];
+    noReflection = () => [
+      cyclist.group,
+      world.vegetation.group,
+      ...(roadSigns ? [roadSigns.group] : []),
+      ...(other ? [other.group] : []),
+      ...life.noReflection,
+    ];
   const horn = new Horn(),
     radar = withRadar() ? new Radar() : null,
-    roadSigns = createRoadSigns(route, world);
-  scene.add(roadSigns.group);
-  const life = createLife(route, world);
+    roadSigns = earth && createRoadSigns(route, earth);
+  if (roadSigns) scene.add(roadSigns.group);
+  const life = earth ? createLife(route, earth) : emptyLife();
   scene.add(life.group);
   leftovers.push(() => life.closeUp());
   let other: ReturnType<typeof createCyclist> | null = null,
     subsection = 0;
   const flatPlane = createMinimap(mapView, route, world),
-    ambience = createAmbience(op.sound ?? false);
+    ambience = createAmbience(op.sound ?? false, !!space);
   leftovers.push(() => ambience.closeUp());
   const eye = new Vector3(),
     looks = new Vector3(),
@@ -205,7 +225,7 @@ async function mount(
     life.closeUp();
     world.closeUp();
     flatPlane.emptyOut();
-    roadSigns.closeUp();
+    roadSigns?.closeUp();
     wind.closeUp();
     reflection?.closeUp();
     renderer.dispose();
@@ -252,12 +272,14 @@ async function mount(
         effort
           ? {
               ...posture.watch({ kmh, rpm, gradient: p.slope, ...effort }, dt),
+              lean: roll,
               greets: life.greeting && kmh > 5 && !firstOne ? 1 : 0,
               celebrates: achievements.watch(m, kmh, ghost === null ? null : ghost - m, dt) && !firstOne ? 1 : 0,
             }
           : (achievements.release(), { ...posture.release(), greets: life.greeting && kmh > 5 && !firstOne ? 1 : 0 }),
       );
       cyclist.firstOne(firstOne);
+      space?.ride(m, kmh, dt, c);
       wind.move(calmRide ? 0 : kmh, dt);
       if (firstOne) {
         // rider's eyes, with a minimal sway in time with the pedaling
@@ -325,7 +347,7 @@ async function mount(
       focusArea.copy(c.position).y += 2.6;
       if ((sinceNotice += dt) >= 0.099) {
         if (!mapView.hidden) flatPlane.draw(m);
-        roadSigns.refresh(m);
+        roadSigns?.refresh(m);
         ambience.refresh(
           {
             kmh,
@@ -352,7 +374,7 @@ async function mount(
         tx = ((S * 2) / P) * 8;
       f.set(Math.round(f.x / tx) * tx, Math.round(f.y), Math.round(f.z / tx) * tx);
       sun.target.position.copy(f);
-      sun.position.copy(f).addScaledVector(SUN, 160);
+      sun.position.copy(f).addScaledVector(space ? space.sun : SUN, 160);
     },
     draw() {
       reflection?.move(scene, focusArea, noReflection());
@@ -364,7 +386,7 @@ async function mount(
     async goTo(m) {
       life.restart();
       await world.goTo(m);
-      if (!level.ultra) return;
+      if (!level.ultra || space) return;
       await world.fillIn(m, goesOn);
       focusArea.copy(en(m)).y += 2.6;
       reflection!.fill(scene, focusArea, noReflection());
@@ -413,7 +435,7 @@ async function mount(
     });
     try {
       renderer.render(scene, cameraRig);
-      reflection?.fill(scene, focusArea, [cyclist.group, world.vegetation.group, roadSigns.group]);
+      reflection?.fill(scene, focusArea, [cyclist.group, world.vegetation.group, ...(roadSigns ? [roadSigns.group] : [])]);
     } finally {
       for (const [o, v, f, n] of before) {
         o.visible = v;

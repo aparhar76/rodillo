@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { initiate, readData, readState, readResponse, targetWatts, requestControl, gradient } from '../src/trainer/ftms';
+import { initiate, readData, readMaxWatts, readState, readResponse, targetWatts, requestControl, gradient } from '../src/trainer/ftms';
 
 const dv = (b: number[]) => new DataView(Uint8Array.from(b).buffer);
 
@@ -26,6 +26,11 @@ test('trainer responses', () => {
   expect(readResponse(dv([0x80, 0x05, 0x04]))!.ok).toBe(false);
   expect(readResponse(dv([0x80, 0x05]))).toBeNull();
   expect(readResponse(dv([0x02, 0x05, 0x01]))).toBeNull();
+});
+test('the most watts the trainer can hold, only if it makes sense', () => {
+  expect(readMaxWatts(dv([0, 0, 0x08, 0x07, 1, 0]))).toBe(1800);
+  expect(readMaxWatts(dv([0, 0, 0, 0, 1, 0]))).toBeUndefined();
+  expect(readMaxWatts(dv([0, 0]))).toBeUndefined();
 });
 test('data with speed, cadence and power', () => {
   expect(readData(dv([0x44, 0x00, 0x50, 0x0a, 0xb0, 0x00, 0xa2, 0x00]))).toEqual({ kmh: 26.4, rpm: 88, watts: 162 });

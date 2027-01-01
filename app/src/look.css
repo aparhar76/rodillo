@@ -271,9 +271,17 @@ button {
 
 /* ---- Routes ---- */
 .tile {
-  height: max(calc(290px * var(--typeface)), clamp(330px, calc(100vh - 340px), 520px));
-  border-radius: 30px;
+  display: grid;
+  height: auto;
+  min-height: calc(238px * var(--typeface));
+  border-radius: 28px;
   background: #1b1b1d;
+}
+/* 16:9, unless the text needs more. */
+.tile::before {
+  content: '';
+  grid-area: 1 / 1;
+  padding-top: 56.25%;
 }
 .tile::after {
   content: '';
@@ -283,13 +291,13 @@ button {
   box-shadow: inset 0 0 0 1px #ffffff24;
 }
 .tile .cover {
-  background: linear-gradient(180deg, #0004 0, #0000 26%, #0000 40%, #000c 80%, #000000eb);
+  background: linear-gradient(180deg, #0004 0, #0000 26%);
 }
 .tile .foot b {
-  font-size: calc(29px * var(--typeface));
+  font-size: calc(25px * var(--typeface));
 }
 .tile .foot > span {
-  font: 600 calc(18px * var(--typeface))/1.35 var(--digits);
+  font: 600 calc(16px * var(--typeface))/1.35 var(--digits);
   letter-spacing: -0.04em;
 }
 .tile .foot small {
@@ -301,30 +309,55 @@ button {
 }
 .tile .trace {
   background: #0008;
+  z-index: 1; /* over the shade of the text */
   right: auto;
-  left: 18px;
-  width: 100px;
-  height: 100px;
-  border-radius: 24px;
+  top: 14px;
+  left: 14px;
+  width: 72px;
+  height: 72px;
+  border-radius: 18px;
 }
+.tile .trace path {
+  stroke-width: 4.5;
+}
+/* In flow: a long name makes the card taller instead of climbing over the track. */
 .tile .foot {
-  left: 22px;
-  right: 22px;
+  position: relative;
+  inset: auto;
+  grid-area: 1 / 1;
+  isolation: isolate;
+  align-self: end;
+  margin: 94px 20px 46px;
+}
+/* The shade starts where the text does, however tall it is. */
+.tile .foot::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: -44px -20px -46px;
+  background: linear-gradient(180deg, #0000 0, #0009 48px, #000000e0 75%, #000000eb);
+}
+.tile .profile {
+  height: 38px;
 }
 .tiles > li {
+  display: grid;
   position: relative;
+  min-width: 0;
 }
 .remove {
   position: absolute;
-  top: 16px;
-  right: 16px;
+  top: 14px;
+  right: 14px;
   background: #1d1d20a6;
   -webkit-backdrop-filter: blur(20px);
   backdrop-filter: blur(20px);
 }
 .gap {
-  height: clamp(330px, calc(100vh - 340px), 520px);
-  border-radius: 30px;
+  aspect-ratio: 16 / 9;
+  height: auto;
+  min-height: calc(238px * var(--typeface));
+  border-radius: 28px;
 }
 .menu .interrupted {
   background: var(--panel);
@@ -884,6 +917,85 @@ button {
   }
 }
 
+/* The route from the side, under its name. */
+.elevation {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  height: 100%;
+  margin: 0;
+  color: #ffffffc7;
+}
+.elevation b {
+  font: 600 calc(13px * min(var(--typeface), 1.3))/1 var(--digits);
+  letter-spacing: -0.04em;
+  white-space: nowrap;
+}
+.elevation .side {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto auto;
+  gap: 6px;
+}
+.elevation svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+.elevation .flat {
+  fill: #ffffff38;
+}
+.elevation polyline {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.elevation p {
+  position: relative;
+  margin: 0;
+  height: calc(14px * min(var(--typeface), 1.3));
+}
+.elevation p b {
+  position: absolute;
+  transform: translateX(-50%);
+}
+.elevation .up {
+  color: #fff;
+  font-weight: 700;
+}
+.elevation .kms b:first-child {
+  transform: none;
+}
+.elevation > span {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: right;
+}
+.elevation .summits {
+  padding-bottom: calc(40px * min(var(--typeface), 1.3) + 4px);
+}
+.elevation .units {
+  justify-content: flex-end;
+  gap: 6px;
+  text-align: left;
+}
+.elevation .units b {
+  height: calc(14px * min(var(--typeface), 1.3));
+}
+.preview .heights {
+  height: calc(132px * min(var(--typeface), 1.3));
+  margin-top: 14px;
+  padding: 12px 14px 10px;
+  border-radius: 24px;
+  background: #ffffff14;
+}
+.heights:empty {
+  visibility: hidden;
+}
+
 /* ---- Workouts: blocks, list and editor ---- */
 .intervals {
   display: block;
@@ -1175,7 +1287,7 @@ button {
   .menu .interrupted {
     grid-template-columns: 1fr;
   }
-  .riding[data-sizeName] {
+  .riding[data-size-name] {
     --k: 0.7;
   }
   .riding .near {

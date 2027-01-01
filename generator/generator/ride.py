@@ -288,6 +288,25 @@ def remove(s: Ride, start: float, until: float) -> Ride:
     )
 
 
+def reverse(s: Ride) -> Ride:
+    """The same road the other way. The watts of one direction mean nothing in the other: a climb is now a descent."""
+    flip = lambda v: None if v is None else v[::-1].copy()
+    return replace(
+        s,
+        d=s.d[-1] - s.d[::-1],
+        t=s.t[-1] - s.t[::-1],
+        lonlat=flip(s.lonlat),
+        alt=flip(s.alt),
+        watts=None,
+        has_times=False,
+        notices=[
+            *(n for n in s.notices if n != NO_POWER),
+            NO_POWER,
+            "Reversed: on one-way streets and roundabouts it goes against the traffic. Look at them before riding",
+        ],
+    )
+
+
 def only(s: Ride, start: float, until: float) -> Ride:
     """Only what was ridden between two meters, counted from zero: the pass without the flat before it or the descent."""
     if not 0 <= start < until <= s.extent:

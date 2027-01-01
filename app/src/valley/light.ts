@@ -22,11 +22,23 @@ import {
   type WebGLProgramParametersWithUniforms,
 } from 'three';
 
-/** Mid-morning in autumn: sun at 25° from the southeast, almost along the valley axis. */
+/** Mid-morning in autumn, just after the rain: sun at 25° from the southeast, almost along the valley axis, and clean air. */
 const azimuth = (163 * Math.PI) / 180,
   high = (25 * Math.PI) / 180;
 export const SUN = new Vector3(Math.sin(azimuth) * Math.cos(high), Math.sin(high), -Math.cos(azimuth) * Math.cos(high));
-export const LUZ = { sun: new Color(1.0, 0.86, 0.66), sky: new Color(0.6, 0.72, 0.88), ground: new Color(0.24, 0.25, 0.17) };
+export type Look = { sun: Color; sunStrength: number; exposure: number; saturation: number; contrast: number };
+export const LUZ = {
+  sun: new Color(1.0, 0.93, 0.8),
+  sunStrength: 6,
+  sky: new Color(0.5, 0.68, 0.95),
+  ground: new Color(0.2, 0.25, 0.16),
+  skyStrength: 1.9,
+  exposure: 1.16,
+  saturation: 1.24,
+  contrast: 0.72,
+};
+/** The space circuits have their own sky and keep a warmer, softer light. */
+export const SPACE_LIGHT: Look = { sun: new Color(1.0, 0.86, 0.66), sunStrength: 5.2, exposure: 1.2, saturation: 1.16, contrast: 0.55 };
 
 const v3 = (v: Vector3 | Color) => {
   const a = v.toArray();
@@ -37,12 +49,12 @@ const HAZE = /* glsl */ `
 const vec3 V_SOL = ${v3(SUN)};
 vec3 hazeColor(vec3 d) {
   float s = max(dot(d, V_SOL), 0.0);
-  return mix(vec3(0.36, 0.51, 0.68), vec3(0.88, 0.77, 0.60), 0.04 + 0.52 * pow(s, 6.0)) + vec3(1.0, 0.74, 0.42) * (0.20 * pow(s, 10.0) + 0.35 * pow(s, 60.0));
+  return mix(vec3(0.40, 0.57, 0.76), vec3(0.86, 0.84, 0.76), 0.04 + 0.286 * pow(s, 6.0)) + vec3(1.0, 0.74, 0.42) * (0.11 * pow(s, 10.0) + 0.1925 * pow(s, 60.0));
 }
 float hazeAmount(vec3 w, float eye, float background) {
   float d = length(w), H = 65.0, k = clamp(w.y / H, -5.0, 9.0), b = exp(-clamp((eye - background) / H, 0.0, 9.0));
   float m = abs(k) > 1e-3 ? (1.0 - exp(-k)) / k : 1.0;
-  return 1.0 - exp(-max(d - 25.0, 0.0) * (b * m / 2600.0 + 1.0 / 15000.0));
+  return 1.0 - exp(-max(d - 25.0, 0.0) * (b * m / 5200.0 + 1.0 / 30000.0));
 }`;
 
 /** `uBackground`: elevation of the valley floor where the bike is, so the haze rises with it. */
@@ -181,14 +193,19 @@ export async function loadTextureFile(name: string, color = true): Promise<Textu
   return t;
 }
 
-/** AgX copes well with the sun head-on, but comes out washed out: contrast and color are given back to it. */
-CHUNK.tonemapping_pars_fragment = CHUNK.tonemapping_pars_fragment.replace(
-  'vec3 CustomToneMapping( vec3 color ) { return color; }',
-  `vec3 CustomToneMapping( vec3 color ) {
+const TONES = CHUNK.tonemapping_pars_fragment;
+/** AgX copes well with the sun head-on, but comes out washed out: contrast and color are given back to it. Call it before any shader is compiled. */
+export function setTones(look: Look): void {
+  CHUNK.tonemapping_pars_fragment = graft(TONES, [
+    [
+      'vec3 CustomToneMapping( vec3 color ) { return color; }',
+      `vec3 CustomToneMapping( vec3 color ) {
   vec3 a = AgXToneMapping( color ); float l = dot( a, vec3( 0.2126, 0.7152, 0.0722 ) );
-  a = max( mix( vec3( l ), a, 1.16 ), 0.0 );
-  vec3 g = pow( a, vec3( 0.4545 ) ); g = mix( g, g * g * ( 3.0 - 2.0 * g ), 0.55 ); return pow( g, vec3( 2.2 ) ); }`,
-);
+  a = max( mix( vec3( l ), a, ${look.saturation.toFixed(3)} ), 0.0 );
+  vec3 g = pow( a, vec3( 0.4545 ) ); g = mix( g, g * g * ( 3.0 - 2.0 * g ), ${look.contrast.toFixed(3)} ); return pow( g, vec3( 2.2 ) ); }`,
+    ],
+  ]);
+}
 
 export function createSky(c: Commons): Mesh {
   const m = new Mesh(
@@ -208,12 +225,12 @@ export function createSky(c: Commons): Mesh {
       }
       void main() {
         vec3 d = normalize(vD); float s = max(dot(d, V_SOL), 0.0), y = max(d.y, 0.0);
-        vec3 col = mix(vec3(0.42, 0.64, 0.88), vec3(0.09, 0.26, 0.62), smoothstep(0.0, 0.55, y));
+        vec3 col = mix(vec3(0.36, 0.61, 0.90), vec3(0.045, 0.19, 0.56), smoothstep(0.0, 0.55, y));
         vec2 q = d.xz / (y + 0.22);
         /* The cloud a little closer to the sun tells which side is lit; overhead you see its gray belly. */
-        float n = heap(q), sunward = heap(q + normalize(V_SOL.xz) * 0.16), cloud = smoothstep(0.57, 0.68, n), thick = smoothstep(0.60, 0.80, n);
+        float n = heap(q), sunward = heap(q + normalize(V_SOL.xz) * 0.16), cloud = smoothstep(0.59, 0.70, n), thick = smoothstep(0.60, 0.80, n);
         float lit = clamp(0.62 + (n - sunward) * 5.0 - thick * 0.35, 0.0, 1.0);
-        vec3 cn = mix(vec3(0.56, 0.63, 0.73), vec3(0.96, 0.94, 0.91), lit) + vec3(1.0, 0.80, 0.55) * pow(s, 6.0) * (1.0 - thick * 0.8) * 0.6;
+        vec3 cn = mix(vec3(0.50, 0.58, 0.70), vec3(1.10, 1.10, 1.08), lit) + vec3(1.0, 0.80, 0.55) * pow(s, 6.0) * (1.0 - thick * 0.8) * 0.6;
         col = mix(col, cn, cloud * 0.94 * smoothstep(0.03, 0.16, y));
         col += vec3(1.0, 0.80, 0.52) * (pow(s, 8.0) * 0.16 + pow(s, 90.0) * 0.6 + pow(s, 1400.0) * 1.6) + vec3(1.0, 0.92, 0.78) * smoothstep(0.9994, 0.9998, s) * 9.0 * (1.0 - thick);
         col = mix(col, hazeColor(d), exp(-y * 16.0) * 0.88);

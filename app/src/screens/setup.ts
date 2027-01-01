@@ -10,6 +10,7 @@ import { choice, type Mount } from '../navigation';
 import { t as tx, type Key } from '../i18n';
 import { header, withFocus, link, row, stepper, group, toggleSwitch, segmented } from '../widgets/list';
 import { drawIntervals, workoutSummary } from '../widgets/intervals';
+import { drawElevation } from '../widgets/elevation';
 import { chooseDashboard } from '../widgets/dashboard';
 import { distance, whole, one } from '../widgets/texts';
 import { connectStrap, connectTrainer } from '../trainer/connection';
@@ -41,7 +42,7 @@ const WHAT: Record<Mode['kind'], Key> = {
 };
 /** Mode, extras and sensors before setting off. */
 export const mountSetup: Mount = (root, goBack, goTo) => {
-  root.innerHTML = `<main class="valley preview"><div class="background"></div><section class="panel">${header('')}<p class="card"></p><div class="col"></div></section><section class="ride"><p class="notice" role="status"></p><div class="row"><button data-a="scenery">${tx('screens.seeScenery')}</button><button class="primary" data-a="begin" disabled>${tx('screens.start')}</button></div></section></main>`;
+  root.innerHTML = `<main class="valley preview"><div class="background"></div><section class="panel">${header('')}<p class="card"></p><div class="heights"></div><div class="col"></div></section><section class="ride"><p class="notice" role="status"></p><div class="row"><button data-a="scenery">${tx('screens.seeScenery')}</button><button class="primary" data-a="begin" disabled>${tx('screens.start')}</button></div></section></main>`;
   const $ = <T extends HTMLElement>(q: string) => root.querySelector<T>(q)!,
     left = $('.col'),
     dashboard = chooseDashboard();
@@ -439,7 +440,8 @@ export const mountSetup: Mount = (root, goBack, goTo) => {
       keepGoing = u && u.m > 200 && u.m < route.extent - 200 ? Math.floor(u.m) : 0;
       $('h1').textContent = route.name;
       $('.card').textContent =
-        `${tx('screens.card', { km: one(route.extent / 1000), m: whole(route.climbGain) })}${route.segments ? tx('screens.cardSections', { n: route.segments.length }) : ''}`;
+        `${tx('screens.card', { km: one(route.extent / 1000), m: whole(route.climbGain) })}${route.segments ? tx('screens.cardSections', { n: route.segments.length }) : ''}${route.approximate ? ` · ${tx('screens.approximate')}` : ''}`;
+      $('.heights').innerHTML = drawElevation(route);
       values();
       const photo = await coverImage(read);
       if (photo && alive) {

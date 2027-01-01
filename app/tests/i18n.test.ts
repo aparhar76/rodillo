@@ -35,3 +35,9 @@ test('numbers follow the language', () => {
   expect(num(1248)).toBe('1248');
   expect(num(6.25, 1)).toBe('6,3');
 });
+
+test('the four ways to ride fit on one line, side by side', () => {
+  const { screens } = Object.fromEntries(areas) as Record<string, { en: Record<string, string>; es: Record<string, string> }>;
+  for (const l of ['en', 'es'] as const)
+    for (const k of ['ergOfRoute', 'fixedWatts', 'realGradient', 'workout']) expect(screens![l][k]!.length, `${l}.${k}`).toBeLessThanOrEqual(10);
+});

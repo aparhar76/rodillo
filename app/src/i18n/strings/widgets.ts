@@ -41,6 +41,7 @@ export const widgets = {
     workoutBlocks: 'Workout blocks',
     targetWatts: 'Target Watts',
     elevation: 'Elevation',
+    elevationSays: 'Elevation, from {low} to {high} m. Gradient by sections: {list}',
   },
   es: {
     cancel: 'Cancelar',
@@ -84,5 +85,6 @@ export const widgets = {
     workoutBlocks: 'Bloques del entreno',
     targetWatts: 'Vatios que te pide',
     elevation: 'Altura',
+    elevationSays: 'Altimetría, de {low} a {high} m de altitud. Pendiente por tramos: {list}',
   },
 } as const;

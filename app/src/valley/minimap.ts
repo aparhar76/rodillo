@@ -16,7 +16,7 @@ const TINT_COLOR: Record<number, [number, number, number]> = {
 };
 
 /** Map of the valley seen from above, rotated to the direction of travel. Each chunk is drawn once. */
-export function createMinimap(drawingArea: HTMLCanvasElement, route: Route, world: World) {
+export function createMinimap(drawingArea: HTMLCanvasElement, route: Route, world: Pick<World, 'near'>) {
   const dpr = Math.min(2, devicePixelRatio),
     q = (SIDE * dpr) / VIEW_SPAN; // pixels per meter
   drawingArea.width = drawingArea.height = SIDE * dpr;
@@ -83,6 +83,12 @@ export function createMinimap(drawingArea: HTMLCanvasElement, route: Route, worl
     if (flatPlanes.size > 9) flatPlanes.delete(flatPlanes.keys().next().value!);
     return c;
   }
+  const whole: number[][] = [];
+  if (route.world)
+    for (let s = 0; s <= route.world.lap + 8; s += 8) {
+      const e = pointAt(route, s);
+      whole.push([e.x, 0, e.z]);
+    }
   const g = drawingArea.getContext('2d')!,
     R = drawingArea.width / 2;
   return {
@@ -95,7 +101,7 @@ export function createMinimap(drawingArea: HTMLCanvasElement, route: Route, worl
       g.beginPath();
       g.arc(R, R, R, 0, 7);
       g.clip();
-      g.fillStyle = 'rgb(82,101,62)';
+      g.fillStyle = route.world ? '#0b0a24' : 'rgb(82,101,62)';
       g.fillRect(0, 0, R * 2, R * 2);
       const cy = R * 1.3;
       g.translate(R, cy);
@@ -114,8 +120,15 @@ export function createMinimap(drawingArea: HTMLCanvasElement, route: Route, worl
         const e = pointAt(route, s);
         l.push([e.x, 0, e.z]);
       }
-      strokeLine(g, l, '#1b2422', 13);
-      strokeLine(g, l, '#f4f1e6', 8);
+      if (route.world) {
+        // The whole lap, faint, and what comes next in color: with levels that cross, the rest would confuse.
+        const s0 = Math.max(0, m - 400);
+        strokeLine(g, whole, '#3b3780', 6);
+        for (let i = 1; i < l.length; i++) strokeLine(g, [l[i - 1]!, l[i]!], `hsl(${((s0 + i * 8) * 0.55) % 360} 95% 68%)`, 9);
+      } else {
+        strokeLine(g, l, '#1b2422', 13);
+        strokeLine(g, l, '#f4f1e6', 8);
+      }
       g.setTransform(1, 0, 0, 1, R, cy);
       const k = 11 * dpr;
       g.beginPath();

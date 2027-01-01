@@ -185,9 +185,27 @@ export class Journey {
     return this.mode.kind === 'workout' && !this.step;
   }
   /** Second at which watts mode was entered from something else: a pause or free riding. */ private enters = -Infinity;
+  /** Where each skipped block was left, by the second it jumped to. */ private left = new Map<number, number>();
   skipBlock(): void {
     const p = this.step;
-    if (p) this.tWorkout = Math.round((this.tWorkout + p.remaining) * 1000) / 1000;
+    if (!p) return;
+    const to = Math.round((this.tWorkout + p.remaining) * 1000) / 1000;
+    this.left.set(to, this.tWorkout);
+    this.tWorkout = to;
+  }
+  /** There is a block behind to go back to: also right after skipping the last one. */
+  get canGoBack(): boolean {
+    return this.mode.kind === 'workout' && this.tWorkout > 0 && (this.step?.i ?? 1) > 0;
+  }
+  /** Back to the block before. One that was skipped resumes at the second it was left; one that was done starts over. */
+  previousBlock(): void {
+    if (this.mode.kind !== 'workout' || !this.canGoBack) return;
+    const steps = this.mode.workout.steps,
+      i = this.step?.i ?? steps.length,
+      from = total({ steps: steps.slice(0, i - 1) }),
+      until = Math.round((from + steps[i - 1]!.duration) * 1000) / 1000;
+    this.tWorkout = this.left.get(until) ?? from;
+    this.left.delete(until);
   }
 
   /** A descent where there was no pedaling on the road: ERG asks only for the minimum, and not pedaling means coasting, not stopping. */

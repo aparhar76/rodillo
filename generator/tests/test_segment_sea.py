@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from generator import create, package, terrain
-from generator.ride import RideError, Ride, only
+from generator.ride import NO_POWER, RideError, Ride, only, reverse
 
 
 def _ride(n=1001):
@@ -28,6 +28,27 @@ def test_segment_is_remembered(tmp_path):
     assert create.segment("x", destination=tmp_path) is None
     create.segment("x", [10, 20], tmp_path)
     assert create.segment("x", destination=tmp_path) == [10, 20]
+
+
+def test_reversed_ride_starts_where_the_other_ended_and_drops_its_watts():
+    a = _ride()
+    b = reverse(a)
+    assert b.d[0] == 0 and b.t[0] == 0 and b.extent == a.extent
+    assert (np.diff(b.d) > 0).all() and (np.diff(b.t) > 0).all()
+    assert (b.lonlat[0] == a.lonlat[-1]).all() and b.alt[0] == a.alt[-1]
+    assert b.watts is None and b.notices.count(NO_POWER) == 1
+
+
+def test_reversed_route_is_another_one_and_respects_the_cuts_of_the_ride(tmp_path):
+    from .helpers import constant_ride, fit_bytes
+
+    f = tmp_path / "a.fit"
+    f.write_bytes(fit_bytes(constant_ride()))
+    id, s = create.ridden_track(f, 0, tmp_path, between=[100, 2600])
+    other, r = create.ridden_track(f, 0, tmp_path, reversed=True)
+    assert other != id and len(other) == 12
+    assert abs(r.extent - s.extent) < 1 and (r.lonlat[0] == s.lonlat[-1]).all()
+    assert create.ridden_track(f, 0, tmp_path)[0] == id
 
 
 def _way(points, **tags):

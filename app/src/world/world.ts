@@ -55,6 +55,7 @@ function geometryData(m: MeshPart): BufferGeometry {
   if (m.uv) g.setAttribute('uv', new BufferAttribute(m.uv, 2));
   if (m.house) g.setAttribute('aHouse', new BufferAttribute(m.house, 4));
   if (m.facadeData) g.setAttribute('aFacade', new BufferAttribute(m.facadeData, 4));
+  if (m.flow) g.setAttribute('aFlow', new BufferAttribute(m.flow, 3));
   g.setIndex(new BufferAttribute(m.idx, 1));
   g.computeBoundingSphere();
   return g;
@@ -279,7 +280,7 @@ export class World {
     this.materials = createMaterials(this.pane, this.shared, textures, reflection);
     this.vegetation = createVegetation(this.shared, textures, renderer);
     this.always = sampleSigns(this.shared);
-    this.cars = new Cars(models, this.shared, reflection);
+    this.cars = new Cars(models, this.shared, reflection, route.approximate);
     this.group.name = 'world';
     scene.add(this.group, this.vegetation.group, this.cars.group);
     const n = route.centerline.length / 5,

@@ -12,7 +12,7 @@ import {
 import type { World } from '../world/world';
 import { EVERY_HERD, herd, type Cow } from '../world/herd';
 import type { Route } from '../route/route';
-import { Part } from './cyclist';
+import { Part } from './parts';
 import { inValley } from './light';
 
 const v = (x: number, y: number, z: number) => new Vector3(x, y, z);

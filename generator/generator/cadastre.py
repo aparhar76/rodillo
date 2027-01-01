@@ -41,12 +41,19 @@ def _entries(xml: bytes, bounds):
             yield u[1].replace("http://", "https://", 1)
 
 
+def _crs(f):
+    """That of the geometry of a house or a door. Each municipality comes in its own UTM zone: 31 in Mallorca, for example."""
+    m = re.search(r'srsName="[^"]*EPSG[^"]*?(\d+)"', f)
+    return int(m[1]) if m else 25830
+
+
 def _rings(f):
-    """Outer outlines only: an inner courtyard cannot be seen from the road."""
+    """Outer outlines only: an inner courtyard cannot be seen from the road. In EPSG:25830."""
+    crs = _crs(f)
     for r in re.findall(r"<gml:exterior>.*?<gml:posList[^>]*>([^<]+)<", f, re.S):
         p = np.array(r.split(), float).reshape(-1, 2)
         if len(p) > 3:
-            yield p[:-1] if np.allclose(p[0], p[-1]) else p
+            yield sources.change_crs(p[:-1] if np.allclose(p[0], p[-1]) else p, crs, 25830)
 
 
 def read(data: bytes, bounds) -> list[dict]:
@@ -103,7 +110,7 @@ def read_doorways(gml: str, bounds) -> list[dict]:
             continue
         q, n = re.search(r"<gml:pos>([^<]+)<", f), re.search(r"<AD:designator>\s*<AD:LocatorDesignator>\s*<AD:designator>\s*(\d+)", f)
         if q and n and int(n[1]):
-            x, y = map(float, q[1].split())
+            x, y = map(float, sources.change_crs([q[1].split()], _crs(f), 25830)[0])
             if bounds.x0 <= x < bounds.x1 and bounds.y0 <= y < bounds.y1:
                 out.append({"p": (x, y), "n": str(int(n[1]))})
     return out

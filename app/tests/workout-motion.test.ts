@@ -98,6 +98,29 @@ test('skipping a block jumps to the start of the next one, and after the last on
   expect(x.state).toBe('rolling');
   expect(s.confirmed!.kind).toBe('gradient');
 });
+test('going back returns to a skipped block where it was left, and to a finished one from its start', async () => {
+  await mount(mode([fixed(300, 1), fixed(5, 0.5), fixed(60, 0.8)]));
+  await underway();
+  expect(x.canGoBack).toBe(false);
+  x.previousBlock();
+  await seg(5);
+  const left = x.tWorkout;
+  x.skipBlock();
+  expect(x.canGoBack).toBe(true);
+  await seg(2);
+  x.previousBlock();
+  expect(x.tWorkout).toBe(left);
+  x.skipBlock();
+  await seg(8);
+  expect(x.step!.i).toBe(2);
+  x.previousBlock();
+  expect(x.tWorkout).toBe(300);
+  x.skipBlock();
+  x.skipBlock();
+  expect(x.surfaceFinish).toBe(true);
+  x.previousBlock();
+  expect(x.step!.i).toBe(2);
+});
 test('a block with no target runs on real slope and then the watts come back', async () => {
   await mount(mode([fixed(20, 0.8), fixed(20, null), fixed(60, 0.8)]));
   await underway();

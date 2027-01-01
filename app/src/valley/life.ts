@@ -1,4 +1,4 @@
-import { Group, Matrix4, Mesh, MeshStandardMaterial, Quaternion, Vector3, type Object3D } from 'three';
+import { Group, Matrix4, Mesh, MeshStandardMaterial, SkinnedMesh, Quaternion, Vector3, type Object3D } from 'three';
 import type { Rolling } from '../world/cars';
 import type { World } from '../world/world';
 import { readLife, Traffic, type Vehicle } from '../world/traffic';
@@ -7,7 +7,7 @@ import { pointAt, type Route } from '../route/route';
 import { createCyclist, type Clothing } from './cyclist';
 import { inValley } from './light';
 import { createMotorbike } from './motorbike';
-import { tilt } from './posture';
+import { Crouch, tilt } from './posture';
 import { createCows } from './cows';
 
 const OUTFITS: Clothing[] = [
@@ -32,7 +32,10 @@ export function createLife(route: Route, world: World, pickedOne = readLife()) {
   const cows = pickedOne === 'nothing' ? null : createCows(route, world, pickedOne === 'few' ? 0.5 : 1);
   if (cows) group.add(cows.group);
   const mat = inValley(new MeshStandardMaterial({ vertexColors: true, roughness: 0.55 }), world.shared, { keyName: 'cyclist' });
-  const bikes = pickedOne === 'nothing' ? [] : OUTFITS.map((r) => ({ c: createCyclist(world.shared, false, r), from: 0, m: 0 })),
+  const bikes =
+      pickedOne === 'nothing'
+        ? []
+        : OUTFITS.map((r) => ({ c: createCyclist(world.shared, false, r, undefined, true), crouch: new Crouch(), from: 0, m: 0 })),
     motorbikes =
       pickedOne === 'nothing'
         ? []
@@ -151,6 +154,7 @@ export function createLife(route: Route, world: World, pickedOne = readLife()) {
           if (b.from !== x.id) {
             b.from = x.id;
             b.m = 0;
+            b.crouch.release();
           }
           const g = b.c.group,
             d = Math.abs(x.s - m);
@@ -160,10 +164,11 @@ export function createLife(route: Route, world: World, pickedOne = readLife()) {
           stain(g, 2 + bikes.indexOf(b), 0.3, 1.9);
           g.quaternion.copy(q).multiply(q2.setFromAxisAngle(LENGTHWISE, -tilt(x.v * 3.6, curve(x))));
           b.m += x.v * dt;
-          const climbs = pointAt(route, x.s).slope * x.dir;
-          b.c.move(b.m, climbs < -5 ? 0 : 82 - Math.max(0, climbs) * 2, dt, {
+          const climbs = pointAt(route, x.s).slope * x.dir,
+            pedals = climbs >= -5;
+          b.c.move(b.m, pedals ? 82 - Math.max(0, climbs) * 2 : 0, dt, {
             foot: 0,
-            aero: x.v > 10.5 ? 1 : 0,
+            ...b.crouch.watch(x.v * 3.6, pedals, dt),
             greets: x.greets ? 1 : 0,
           });
           continue;
@@ -188,6 +193,7 @@ export function createLife(route: Route, world: World, pickedOne = readLife()) {
           if (o instanceof Mesh) {
             o.geometry.dispose();
             (o.material as MeshStandardMaterial).dispose();
+            if (o instanceof SkinnedMesh) o.skeleton.dispose();
           }
         });
       for (const { o } of motorbikes) o.geometry.dispose();

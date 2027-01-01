@@ -1,11 +1,14 @@
 import { BleClient, numberToUUID } from '@capacitor-community/bluetooth-le';
 import { t, type Key } from '../i18n';
 import { Channel } from './channel';
-import { readData, readState, UUID, type Notice, type Data, type Reply } from './ftms';
+import { readData, readMaxWatts, readState, UUID, type Notice, type Data, type Reply } from './ftms';
 import { readHeartRate, UUID_HEART_RATE, type HeartRateMonitor } from './heartRate';
 import type { Trainer } from './trainer';
 
-const [SERVICE, DATA, CONTROL_POINT, STATE] = [UUID.service, UUID.data, UUID.control, UUID.state].map(numberToUUID) as [
+const [SERVICE, DATA, CONTROL_POINT, STATE, POWER_RANGE] = [UUID.service, UUID.data, UUID.control, UUID.state, UUID.powerRange].map(
+  numberToUUID,
+) as [
+  string,
   string,
   string,
   string,
@@ -67,6 +70,7 @@ class Link {
 }
 
 export class TrainerBle implements Trainer {
+  maxWatts: number | undefined;
   private link = new Link('trainer.id', [SERVICE, POWER], 'trainer.pickTrainer');
   private receive: (d: Data) => void = () => {};
   private dropout: () => void = () => {};
@@ -83,6 +87,10 @@ export class TrainerBle implements Trainer {
       const o = readData(d);
       if (o) this.receive(o);
     });
+    // Optional in the profile: without it, only this app's own limits apply.
+    this.maxWatts = await BleClient.read(id, SERVICE, POWER_RANGE, { timeout: 2000 })
+      .then(readMaxWatts)
+      .catch(() => undefined);
     // Some trainers have no status notifications: then all that's left is to repeat the order.
     await BleClient.startNotifications(id, SERVICE, STATE, (d) => {
       const a = readState(d);

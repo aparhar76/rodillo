@@ -23,12 +23,12 @@ test('the menu offers the routes and the trainer and shows the attribution', () 
   expect([...root.querySelectorAll('button')].map((b) => b.dataset.screen)).toEqual(['menu', 'sessions', 'settings', 'trainer', undefined]); // the tabs and two actions: test the trainer and import
   expect(root.querySelector('[aria-current=page]')!.textContent).toBe('Routes');
   expect(attribution()).toBe(
-    '© OpenStreetMap contributors (ODbL) · © IGN/CNIG (CC BY 4.0) · © Dirección General del Catastro · © Ministerio para la Transición Ecológica y el Reto Demográfico',
+    '© OpenStreetMap contributors (ODbL) · © IGN/CNIG (CC BY 4.0) · © Dirección General del Catastro · © Ministerio para la Transición Ecológica y el Reto Demográfico · Outside Spain: Mapzen Terrain Tiles (EU-DEM, Copernicus; SRTM, USGS) and ESA WorldCover (CC BY 4.0)',
   );
   expect(root.textContent).toContain(attribution());
   setLang('es');
   expect(attribution()).toBe(
-    '© colaboradores de OpenStreetMap (ODbL) · © IGN/CNIG (CC BY 4.0) · © Dirección General del Catastro · © Ministerio para la Transición Ecológica y el Reto Demográfico',
+    '© colaboradores de OpenStreetMap (ODbL) · © IGN/CNIG (CC BY 4.0) · © Dirección General del Catastro · © Ministerio para la Transición Ecológica y el Reto Demográfico · Fuera de España: Mapzen Terrain Tiles (EU-DEM, Copernicus; SRTM, USGS) y ESA WorldCover (CC BY 4.0)',
   );
 });
 

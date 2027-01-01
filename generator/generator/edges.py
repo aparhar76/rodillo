@@ -11,7 +11,7 @@ import numpy as np
 from scipy import ndimage as ndi
 from scipy.spatial import cKDTree
 
-from .sources import CACHE
+from .sources import CACHE, change_crs
 
 FOLDER = CACHE / "lidar3"
 PAGE_URL = "https://centrodedescargas.cnig.es/CentroDescargas/lidar-tercera-cobertura"
@@ -26,28 +26,36 @@ MINIMUM, GAP, MAX_SOLO_GAP = (
 
 
 def _name(f):
-    """(km east, km north of the top edge), as the IGN names them."""
-    m = re.search(r"(\d{3})[-_](\d{4})[-_]H30", Path(f).name)
-    return (int(m[1]), int(m[2])) if m else None
+    """(km east, km north of the top edge, UTM zone), as the IGN names them."""
+    m = re.search(r"(\d{3})[-_](\d{4})[-_]H(30|31)", Path(f).name)
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
 
 
-def leaves(q, margin=12):
-    """Those the journey runs over, in EPSG:25830."""
+def leaves(q, zone=30, margin=12):
+    """Those the journey runs over. `q`, in the UTM zone of the sheets."""
     return {
-        (int(x // 1000), int(y // 1000) + 1)
+        (int(x // 1000), int(y // 1000) + 1, zone)
         for dx in (-margin, margin)
         for dy in (-margin, margin)
         for x, y in np.asarray(q)[:, :2] + [dx, dy]
     }
 
 
+def _zone(q, exists):
+    """The one whose sheets cover more of the journey. If they are even, the one the journey is in: 31 east of Greenwich."""
+    own = 31 if change_crs(q[30].mean(0)[None], 25830, 4326)[0, 0] >= 0 else 30
+    covered = {z: sum((int(x // 1000), int(y // 1000) + 1, z) in exists for x, y in p) for z, p in q.items()}
+    return max(covered, key=lambda z: (covered[z], z == own))
+
+
 def read(q, folder: Path = FOLDER, progress=lambda i, n: None):
     """Points less than `NEAR` from the journey, and missing sheets. `q`: the centerline every few meters, in EPSG:25830."""
-    wants = leaves(q)
     exists = (
         {n: f for f in sorted(Path(folder).glob("*")) if f.suffix.lower() == ".laz" and (n := _name(f))} if Path(folder).exists() else {}
     )
-    portions = []
+    by_zone = {z: change_crs(np.asarray(q)[:, :2], 25830, 25800 + z) for z in (30, 31)}
+    zone = _zone(by_zone, set(exists))
+    q, wants, portions = by_zone[zone], leaves(by_zone[zone], zone), []
     for k, n in enumerate(available := sorted(wants & set(exists))):
         progress(k, len(available))
         import laspy
@@ -59,10 +67,10 @@ def read(q, folder: Path = FOLDER, progress=lambda i, n: None):
         good_ones = np.unique(np.concatenate([key_name(e[:, 0] + i * NEAR, e[:, 1] + j * NEAR) for i in (-1, 0, 1) for j in (-1, 0, 1)]))
         s = np.flatnonzero(np.isin(key_name(x, y), good_ones))
         s = s[np.isfinite(cKDTree(e).query(np.c_[x[s], y[s]], distance_upper_bound=NEAR)[0])]
-        red, go_to = np.asarray(l.street_net)[s].astype(float), np.asarray(l.nir)[s].astype(float)
+        red, go_to = np.asarray(l.red)[s].astype(float), np.asarray(l.nir)[s].astype(float)
         portions.append(
             (
-                np.c_[x[s], y[s], np.asarray(l.z)[s]],
+                np.c_[change_crs(np.c_[x[s], y[s]], 25800 + zone, 25830), np.asarray(l.z)[s]],
                 np.asarray(l.classification)[s],
                 np.asarray(l.number_of_returns)[s] > 1,
                 np.where(red + go_to > 0, (go_to - red) / np.maximum(red + go_to, 1), np.nan),

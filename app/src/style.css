@@ -314,6 +314,7 @@ p {
 }
 .valley::before {
   top: 0;
+  height: 230px; /* all of the ellipse: cut short, its edge shows on a plain sky */
   background: radial-gradient(ellipse 460px 230px at 0 0, #0a1210a6, transparent);
 }
 .valley::after {
@@ -1568,6 +1569,14 @@ button.row-l:active {
     inset 0 0 0 1px #ffffff24,
     0 8px 30px #0004;
 }
+.riding .remotes .skipBack {
+  width: 72px;
+  min-height: 68px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  font-size: 22px;
+}
 .riding .remotes .width {
   display: flex;
   align-items: center;
@@ -1700,7 +1709,7 @@ button.row-l:active {
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(480px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(calc(330px * var(--typeface)), 34%)), 1fr));
   gap: 18px;
   width: 100%;
 }
@@ -2194,10 +2203,10 @@ button.row-l:active {
   --k: 1;
   --small: max(14px, calc(18px * var(--k)));
 }
-.riding[data-sizeName='2'] {
+.riding[data-size-name='2'] {
   --k: 0.85;
 }
-.riding[data-sizeName='1'] {
+.riding[data-size-name='1'] {
   --k: 0.7;
 }
 .data,
@@ -2334,16 +2343,22 @@ button.row-l:active {
 .riding {
   --map-color: 210px;
 }
-.riding[data-mapView='no'] {
+/* On an iPad narrower than the 11-inch one, the full-size map would cover the cadence: it takes the room that is left. */
+@media (min-width: 961px) {
+  .riding[data-shape='dial'] {
+    --map-color: min(210px, calc(50vw - 75px - 316px * var(--k)));
+  }
+}
+.riding[data-map-view='no'] {
   --map-color: 0px;
 }
-.riding[data-mapView='no'] .near {
+.riding[data-map-view='no'] .near {
   top: var(--top-inset);
 }
-.riding[data-mapView='no'][data-shape='computer'] .near {
+.riding[data-map-view='no'][data-shape='computer'] .near {
   top: calc(var(--top-inset) + 86px);
 }
-.riding[data-mapView='no'][data-shape='computer'] .fixes {
+.riding[data-map-view='no'][data-shape='computer'] .fixes {
   right: var(--right-inset);
 }
 .riding .mapView {

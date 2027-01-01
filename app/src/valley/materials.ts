@@ -3,7 +3,8 @@ import { createNumbers } from './numbers';
 import { loadTextureFile, inValley, type Commons } from './light';
 import { ROCK, ROCK_NORMAL, ROCK_VERTEX } from './rock';
 import { FUNCTIONS, VERTEX } from './facade';
-import { MIRROR, facadeUltra, type Reflection } from './reflection';
+import { facadeUltra, type Reflection } from './reflection';
+import { createWater } from './water';
 import type { Window } from '../world/window';
 import { CROWN_GEAR, ROOF_SLOPE } from '../world/build';
 
@@ -146,26 +147,7 @@ export function createMaterials(v: Window, c: Commons, t: Textures, /** Ultra on
       keyName,
       color: `{ vec4 b = texture2D(uNoise, vWorld.xz / ${esc.toFixed(2)}), e = texture2D(uNoise, vWorld.xz / 1.1); diffuseColor.rgb *= 0.70 + 0.35 * b.r + 0.35 * e.a; }`,
     });
-  // Two scales rotated against each other, so the repetition isn't seen from the air; the ripple fades out in the distance, where it only produced dots.
-  const river = inValley(new MeshStandardMaterial({ color: 0xffffff, roughness: 0.22, metalness: 0 }), c, {
-    keyName: reflection ? 'river-ultra' : 'river',
-    ...(reflection && { uniforms: reflection.uniforms }),
-    color: `{ vec2 p = vWorld.xz; float n1 = texture2D(uNoise, p / 211.0).r, n2 = texture2D(uNoise, vec2(p.y, -p.x) / 67.0 + n1 * 0.35).g, n3 = texture2D(uNoise, vec2(p.x * 0.8 + p.y * 0.6, p.y * 0.8 - p.x * 0.6) / 11.0 + vec2(uFlow * 0.012)).b;
-      float lowPart = smoothstep(0.40, 0.72, n1 * 0.5 + n2 * 0.5); diffuseColor.rgb = mix(vec3(0.030, 0.052, 0.045), vec3(0.105, 0.115, 0.078), lowPart * 0.8) * (0.9 + 0.2 * n3);
-      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.52, 0.55, 0.54), smoothstep(0.55, 0.75, lowPart) * smoothstep(0.60, 0.74, n3) * 0.5);
-      // Water within a meter of elevation is the sea or an estuary: bluish green and with no pebbles showing.
-      float sea = 1.0 - smoothstep(0.4, 1.2, vWorld.y); diffuseColor.rgb = mix(diffuseColor.rgb, mix(vec3(0.020, 0.070, 0.085), vec3(0.045, 0.125, 0.130), n1 * 0.6 + n2 * 0.4) * (0.85 + 0.3 * n3), sea); }`,
-    normal:
-      'normal = normalize(normal + (texture2D(uNoise, vWorld.xz / 3.1 + vec2(uFlow * 0.05)).rgb - 0.5) * 0.35 * exp(-distance(vWorld, cameraPosition) / 45.0));',
-    final: `{ float a = max(0.0, normalize(cameraPosition - vWorld).y); float gleam = texture2D(uNoise, vec2(vWorld.x + vWorld.z, vWorld.x - vWorld.z) / 19.0 + vec2(uFlow * 0.006)).b;
-      vec3 sky = mix(vec3(0.045, 0.062, 0.050), vec3(0.15, 0.19, 0.20), smoothstep(0.42, 0.72, gleam)); // in the valley the water mostly reflects hillside, with glints of sky; at sea, sky
-      sky = mix(sky, vec3(0.36, 0.47, 0.55), 1.0 - smoothstep(0.4, 1.2, vWorld.y));
-      // Facing the low sun, the whole river burned out to white: it glints in flashes, not like a sheet.
-      float light = dot(gl_FragColor.rgb, vec3(0.3, 0.6, 0.1)), spark = smoothstep(0.34, 0.52, texture2D(uNoise, vWorld.xz / 2.3 + vec2(uFlow * 0.03)).g * texture2D(uNoise, vWorld.zx / 37.0 - vec2(uFlow * 0.004)).r * 1.3) * exp(-distance(vWorld, cameraPosition) / 120.0); gl_FragColor.rgb *= min(1.0, (mix(0.17, 0.055, smoothstep(0.4, 1.2, vWorld.y)) + 1.3 * spark) / max(light, 1e-3));
-      ${reflection ? 'vec3 r = reflect(normalize(vWorld - cameraPosition), inverseTransformDirection(normal, viewMatrix)); r.y = abs(r.y) + 0.02; sky = mix(sky, mirror(normalize(r), 1.5), uMirror);' : ''}
-      gl_FragColor.rgb = mix(gl_FragColor.rgb, sky, 0.06 + 0.50 * pow(1.0 - a, 3.0)); }`,
-    fragment: `uniform float uTime; \n#define uFlow uTime\n${reflection ? MIRROR : ''}`,
-  });
+  const river = createWater(c, reflection);
 
   const house = inValley(new MeshLambertMaterial(), c, {
     keyName: reflection ? 'house-ultra' : 'house',

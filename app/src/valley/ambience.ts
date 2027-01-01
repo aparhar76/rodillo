@@ -10,6 +10,7 @@ export const which = (q: { kind: 'car' | 'motorbike' }): Loop => q.kind;
 /** Playback rate of a loop: lower if it goes slowly and, through the Doppler effect, higher if it's approaching (`aboutInfo`, m/s). */
 export const tone = (force: number, aboutInfo: number): number =>
   (0.84 + 0.16 * Math.min(1.2, force)) * (343 / (343 - Math.max(-35, Math.min(35, aboutInfo))));
+export type ToySound = 'prize' | 'pass' | 'bounce' | 'break';
 export type Situation = {
   kmh: number;
   rpm: number;
@@ -67,8 +68,38 @@ function noise(c: Audio, seconds: number, pink: boolean): AudioBuffer {
   }
   return b;
 }
+/** An open chord whose notes come and go on their own, each at its own pace. Nothing recorded, and it never repeats. */
+function pad(c: Audio, where: AudioNode): void {
+  const out = c.createGain(),
+    f = c.createBiquadFilter();
+  out.gain.value = 0.02;
+  f.type = 'lowpass';
+  f.frequency.value = 1500;
+  f.connect(out).connect(where);
+  [110, 164.81, 220, 277.18, 329.63, 415.3, 493.88, 659.26].forEach((hz, i) => {
+    const g = c.createGain(),
+      p = c.createStereoPanner(),
+      slow = c.createOscillator(),
+      depth = c.createGain();
+    g.gain.value = 0.5 / (1 + i * 0.35);
+    slow.frequency.value = 0.021 + 0.0137 * ((i * 5) % 8);
+    depth.gain.value = g.gain.value * 0.95;
+    slow.connect(depth).connect(g.gain);
+    slow.start();
+    p.pan.value = ((i % 3) - 1) * 0.6;
+    g.connect(p).connect(f);
+    for (const cents of [-5, 5]) {
+      const o = c.createOscillator();
+      o.type = i < 3 ? 'triangle' : 'sine';
+      o.frequency.value = hz;
+      o.detune.value = cents;
+      o.connect(g);
+      o.start();
+    }
+  });
+}
 /** Builds the graph on any context; the test one needs no speakers. */
-export function mountAmbience(c: Audio, withHub = readHub()) {
+export function mountAmbience(c: Audio, withHub = readHub(), /** No birds, no leaves, no river: a slow chord. */ inSpace = false) {
   const ride = c.createGain(),
     limit = c.createDynamicsCompressor();
   limit.threshold.value = -14;
@@ -168,6 +199,23 @@ export function mountAmbience(c: Audio, withHub = readHub()) {
       t += duration + [0.07, 0.035, 0.12][species]! * (0.8 + Math.random() * 0.5);
     }
   };
+  if (inSpace) pad(c, ride);
+  /** One note that is struck and dies away. */
+  const strike = (at: number, from: number, to: number, lasts: number, force: number, side: number, wave: OscillatorType = 'sine') => {
+    const o = c.createOscillator(),
+      g = c.createGain(),
+      p = c.createStereoPanner();
+    o.type = wave;
+    o.frequency.setValueAtTime(from, at);
+    if (to !== from) o.frequency.exponentialRampToValueAtTime(to, at + lasts * 0.6);
+    g.gain.setValueAtTime(0, at);
+    g.gain.linearRampToValueAtTime(force, at + 0.004);
+    g.gain.exponentialRampToValueAtTime(force * 0.001, at + lasts);
+    p.pan.value = side;
+    o.connect(g).connect(p).connect(ride);
+    o.start(at);
+    o.stop(at + lasts + 0.02);
+  };
   let beepSound: AudioBuffer | null = null;
   return {
     ride,
@@ -186,6 +234,38 @@ export function mountAmbience(c: Audio, withHub = readHub()) {
       p.pan.value = -0.25;
       s.connect(f).connect(g).connect(p).connect(ride);
       s.start();
+    },
+    /** What happens on a circuit in space: a bottle picked up, a shell that goes by, hits the rail or breaks up. */
+    toy(kind: ToySound) {
+      const t = c.currentTime + 0.01;
+      if (kind === 'prize')
+        // Notes of the chord underneath, going up like a handful of little bells.
+        [440, 554.37, 659.26, 880, 1108.73, 1318.51].forEach((hz, i) => {
+          strike(t + i * 0.055, hz, hz, 0.9, 0.05, (i / 5 - 0.5) * 0.8);
+          strike(t + i * 0.055, hz * 2.76, hz * 2.76, 0.25, 0.012, (i / 5 - 0.5) * 0.8);
+        });
+      else if (kind === 'bounce') {
+        strike(t, 520, 210, 0.16, 0.09, -0.6, 'triangle');
+        strike(t, 1900, 1300, 0.05, 0.03, -0.6);
+      } else if (kind === 'break') [1318.51, 1108.73, 880, 659.26].forEach((hz, i) => strike(t + i * 0.04, hz, hz, 0.4, 0.04, -0.4));
+      else {
+        const s = c.createBufferSource(),
+          f = c.createBiquadFilter(),
+          g = c.createGain(),
+          p = c.createStereoPanner();
+        s.buffer = white;
+        f.type = 'bandpass';
+        f.Q.value = 1.4;
+        f.frequency.setValueAtTime(500, t);
+        f.frequency.exponentialRampToValueAtTime(1500, t + 0.25);
+        f.frequency.exponentialRampToValueAtTime(420, t + 0.8);
+        g.gain.setValueAtTime(0, t);
+        g.gain.linearRampToValueAtTime(0.24, t + 0.25);
+        g.gain.linearRampToValueAtTime(0, t + 0.8);
+        p.pan.value = -0.5;
+        s.connect(f).connect(g).connect(p).connect(ride);
+        s.start(t, Math.random() * 3, 0.85);
+      }
     },
     /** Someone is coming up from behind. */
     notify() {
@@ -208,7 +288,7 @@ export function mountAmbience(c: Audio, withHub = readHub()) {
       a(wind.g.gain, m.wind * 2.4 * r);
       a(river.g.gain, m.river);
       a(river2.g.gain, m.river * 0.45);
-      a(leaves.g.gain, m.leaves * 1.6 * r * r);
+      a(leaves.g.gain, inSpace ? 0 : m.leaves * 1.6 * r * r);
       const quickly = (p: AudioParam, v: number) => p.setTargetAtTime(v, t, 0.09),
         passes = s.car && Number.isFinite(s.car.d) ? s.car : null,
         own = passes && m.car ? which({ kind: passes.kind ?? 'car' }) : null,
@@ -245,7 +325,7 @@ export function mountAmbience(c: Audio, withHub = readHub()) {
         }
         until += n;
       }
-      if ((chirp -= dt) <= 0) {
+      if (!inSpace && (chirp -= dt) <= 0) {
         bird(t + 0.05);
         chirp = 1.2 + Math.random() * (7 - 4 * s.woodland);
       }
@@ -254,11 +334,11 @@ export function mountAmbience(c: Audio, withHub = readHub()) {
 }
 
 /** Plays on the iPad without cutting off any music that's playing. Has to be created after a tap. */
-export function createAmbience(isActive: boolean) {
+export function createAmbience(isActive: boolean, inSpace = false) {
   const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
   if (session) session.type = 'ambient';
   const c = new AudioContext({ latencyHint: 'playback' }),
-    a = mountAmbience(c);
+    a = mountAmbience(c, undefined, inSpace);
   a.ride.gain.value = 0;
   let placed = isActive;
   /** When off, the sound really stops: going on computing it was wasting battery. */
@@ -300,6 +380,9 @@ export function createAmbience(isActive: boolean) {
     },
     horn: () => {
       if (sounding()) a.horn();
+    },
+    toy: (kind: ToySound) => {
+      if (sounding()) a.toy(kind);
     },
     activate: put,
     closeUp: () => {

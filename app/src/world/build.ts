@@ -2,6 +2,7 @@ import { COLUMNS, ROWS_N, type Plate } from './groundFloors';
 import { GROUND_FLOOR, house, Houses, WALL, type Edificio } from './houses';
 import { thing, type Thing } from './props';
 import { pave } from './pavement';
+import { refine, ribbons, sheetFlow, shoreline } from './flow';
 
 /** Geometry of a 500 m chunk from its data. Pure: runs in a worker and is tested without graphics.
  *  Everything is relative to the chunk's northwest corner: 16 km from the origin, absolute coordinates would make the image jitter. */
@@ -74,6 +75,7 @@ export type MeshPart = {
   uv?: Float32Array;
   house?: Float32Array;
   facadeData?: Float32Array;
+  /** Only in the water: speed towards x and z, and meters to the waterline (`flow.ts`). */ flow?: Float32Array;
   idx: Uint32Array;
   /** From here on, the coarse triangles for viewing from afar. */ far?: number;
   /** The first ones, which are enough from afar: the rest are eaves, bay windows and chimneys. */ basic?: number;
@@ -138,12 +140,23 @@ export function reader(d: { heights: Uint16Array; landCover: Uint8Array; objects
       o = j * NODES + i;
     return b + ((h[o]! * (1 - p) + h[o + 1]! * p) * (1 - q) + (h[o + NODES]! * (1 - p) + h[o + NODES + 1]! * p) * q) / 100;
   };
+  /** The same over the triangles that are drawn, not smoothed between the four points: what is laid on the ground does not sink. */
+  const surface = (x: number, z: number) => {
+    const u = Math.min(NODES - 1.001, Math.max(0, x / STEP + MARGIN)),
+      v = Math.min(NODES - 1.001, Math.max(0, z / STEP + MARGIN)),
+      o = Math.floor(v) * NODES + Math.floor(u),
+      p = u % 1,
+      q = v % 1,
+      [k, e, f] = p + q < 1 ? [h[o]!, h[o + 1]!, h[o + NODES]!] : [h[o + NODES + 1]!, h[o + NODES]!, h[o + 1]!],
+      [s, t] = p + q < 1 ? [p, q] : [1 - p, 1 - q];
+    return b + (k + (e - k) * s + (f - k) * t) / 100;
+  };
   const ground = (x: number, z: number) =>
     c[
       Math.min(COVER_CELLS - 1, Math.max(0, Math.floor(z / COVER_STEP))) * COVER_CELLS +
         Math.min(COVER_CELLS - 1, Math.max(0, Math.floor(x / COVER_STEP)))
     ]!;
-  return { height, ground };
+  return { height, surface, ground };
 }
 
 // ---------- meshes ----------
@@ -1962,17 +1975,26 @@ export function buildChunk(rawData: ChunkData): ChunkParts {
     for (const r of [-0.5, 0.5]) sweep(rails, p, () => TRAIN_LANE.map(([a, b]) => [a + r, b] as const));
   }
   for (const b of o.mouths ?? []) trainMouth(houses, rel([b.p])[0]!, b.d, b.width);
+  let flow: number[] = [],
+    shore: number[][] = [];
   if (o.water) {
-    extend(river, o.water, x0, z0, false);
+    const own = o.water.v.map((q, i) => (i % 3 === 0 ? q - x0 : i % 3 === 2 ? q - z0 : q));
+    shore = shoreline(own, o.water.i);
+    const sheet = refine(own, o.water.i, shore);
+    extend(river, sheet, 0, 0, false);
+    flow = sheetFlow(sheet.v, shore, { heights: rawData.heights, base: o.base });
     moveAside(ballast, o.water, x0, z0);
   }
-  for (const r of o.rivers ?? []) {
-    const w = r.kind === 'river' ? 6 : 1,
-      y = r.kind === 'river' ? 0.35 : 0.05;
-    sweep(river, rel(r.points), () => [
-      [-w, y],
-      [w, y],
-    ]);
+  if (o.rivers) {
+    const narrow = ribbons(
+        o.rivers.map((r) => ({ p: rel(r.points), ...(r.kind === 'river' ? { half: 6, lift: 0.15 } : { half: 1, lift: 0 }) })),
+        l.surface,
+        shore,
+      ),
+      b = river.n;
+    river.pos.push(...narrow.pos);
+    river.idx.push(...narrow.idx.map((k) => k + b));
+    flow.push(...narrow.flow);
   }
   const water = [
       ...(o.rivers ?? []).filter((r) => r.kind === 'river').flatMap((r) => r.points),
@@ -2036,7 +2058,8 @@ export function buildChunk(rawData: ChunkData): ChunkParts {
   putIn('marks', marks, false);
   putIn('ballast', ballast);
   putIn('rails', rails, false);
-  putIn('river', river);
+  putIn('river', river, false);
+  if (meshes.river) meshes.river.flow = new Float32Array(flow);
   const ed = houses.mesh();
   if (ed) meshes.buildings = ed;
   const numbering = number_(houses.plates);
@@ -2052,7 +2075,7 @@ export function buildChunk(rawData: ChunkData): ChunkParts {
 /** Buffers transferred to the main thread without copying them. */
 export const transferables = (p: ChunkParts): ArrayBuffer[] =>
   [
-    ...Object.values(p.meshes).flatMap((m) => [m.pos, m.nor, m.idx, m.uv, m.house, m.facadeData]),
+    ...Object.values(p.meshes).flatMap((m) => [m.pos, m.nor, m.idx, m.uv, m.house, m.facadeData, m.flow]),
     p.trees,
     ...p.verge.flatMap((l) => [l.matrices, l.tints]),
   ]

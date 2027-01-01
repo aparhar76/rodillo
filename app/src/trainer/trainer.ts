@@ -10,6 +10,8 @@ export interface Trainer {
   /** Changes reported by the trainer, its own or from another device. */
   onWarn(f: (a: Notice) => void): void;
   disconnect(): Promise<void>;
+  /** Most watts the trainer says it can hold, known after `connect`. */
+  maxWatts?: number;
   /** Simulated one only: emits one reading per second. */
   heartbeat?(): void;
 }
@@ -23,7 +25,7 @@ export type NoticeId = 'rejection' | 'silence' | 'absent' | 'dropout' | 'control
 const COMMAND_NOTICES: readonly (NoticeId | null)[] = ['silence', 'rejection', 'control'];
 const RAMP = 10; // W per second
 const INPUT_ENTRY = 100; // W of the first target, so as not to come in all at once
-const SLOPE = 1; // slope points per second when coming back from a dropout
+const SLOPE = 1; // slope points per second, riding or when coming back from a dropout
 const RETRY = 2000;
 const REPEAT = 2000; // ms between repeats of the order in force: another device may have changed it
 const VALIDITY = 5000; // ms without data before it stops being treated as valid
@@ -156,15 +158,16 @@ export class Session {
     });
   }
 
-  /** Sets the target and sends the first step. The rest of the ramp goes out on each `tick`. With `seconds`, the change is spread over that time and the slope doesn't exceed half a point per second; with 0 it happens at once. If the trainer rejects it, it's repeated after 10 s. */
+  /** Sets the target and sends the first step. The rest of the ramp goes out on each `tick`. With `seconds`, the change is spread over that time and the slope doesn't exceed one point per second; with 0 it happens at once. If the trainer rejects it, it's repeated after 10 s. */
   async send(o: Command, seconds?: number): Promise<boolean> {
+    if (o.kind === 'watts') o = { kind: 'watts', value: Math.min(o.value, this.r.maxWatts ?? Infinity) };
     this.target = o;
     this.noticeId = null;
     this.advance = null;
     this.waiting = 0;
     const from = this.confirmed?.kind === o.kind ? this.confirmed.value : o.kind === 'watts' ? INPUT_ENTRY : 0;
     this.pace =
-      seconds === 0 ? Infinity : seconds ? (o.kind === 'gradient' ? 0.5 : Math.max(0.1, Math.abs(o.value - from) / seconds)) : null;
+      seconds === 0 ? Infinity : seconds ? (o.kind === 'gradient' ? SLOPE : Math.max(0.1, Math.abs(o.value - from) / seconds)) : null;
     // A climb's goal changes every second: if this one's step has already gone out, only the goal is moved.
     if (seconds && o.kind === 'gradient' && this.confirmed?.kind === 'gradient' && (this.sending > 0 || this.clock() - this.die < 900))
       return true;
