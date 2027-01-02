@@ -72,6 +72,13 @@ CH_ALTI3D_COLLECTION = "ch.swisstopo.swissalti3d"
 CH_SURFACE3D_COLLECTION = "ch.swisstopo.swisssurface3d-raster"
 CH_RELIEF_CELL = 4000
 
+JP_PHOTO_URL = "https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg"
+JP_DEM5A_URL = "https://cyberjapandata.gsi.go.jp/xyz/dem5a_png/{z}/{x}/{y}.png"
+JP_DEM5B_URL = "https://cyberjapandata.gsi.go.jp/xyz/dem5b_png/{z}/{x}/{y}.png"
+JP_DEM10_URL = "https://cyberjapandata.gsi.go.jp/xyz/dem_png/{z}/{x}/{y}.png"
+JP_RELIEF_CELL = 4000
+JP_MAX_WORKERS = 6
+
 # Simplified WGS84 boundary polygon for Switzerland + Liechtenstein (lon, lat),
 # separating Geneva / Jura / Valais cleanly from France (Chamonix, Annecy, Alsace).
 CH_POLYGON_COORDS: list[tuple[float, float]] = [
@@ -185,6 +192,10 @@ class Provider(ABC):
         inside[in_bbox] = shapely.covers(poly, shapely.points(lon[in_bbox], lat[in_bbox]))
         return float(inside.mean())
 
+    def bind_track(self, lonlat) -> "Provider":
+        """Optionally bind track-dependent state (e.g., dynamic UTM zone). Static-CRS providers return self unchanged."""
+        return self
+
     def to_projected(self, lonlat) -> np.ndarray:
         from pyproj import Transformer
 
@@ -242,6 +253,10 @@ class SpainProvider(Provider):
     lon_bounds = (-9.6, 4.6)
     lat_bounds = (35.7, 44.0)
     attribution = sources.ATTRIBUTION
+
+    def bind_track(self, lonlat) -> "Provider":
+        """Optionally bind track-dependent state (e.g., dynamic UTM zone). Static-CRS providers return self unchanged."""
+        return self
 
     def to_projected(self, lonlat) -> np.ndarray:
         return sources.to_utm(lonlat)
@@ -1266,11 +1281,251 @@ class SwitzerlandProvider(Provider):
         return out[: round(bounds.high / step), : round(bounds.width / step)]
 
 
+def decode_gsi_png(rgb: np.ndarray) -> np.ndarray:
+    """Decode GSI 24-bit RGB PNG elevation tiles (0.01 m units; (128, 0, 0) => NaN)."""
+    arr = np.asarray(rgb, dtype="int32")
+    x = (arr[..., 0] << 16) + (arr[..., 1] << 8) + arr[..., 2]
+    out = np.where(x < (1 << 23), x * 0.01, (x - (1 << 24)) * 0.01).astype("float32")
+    out[x == (1 << 23)] = np.nan
+    return out
+
+
+def _fetch_gsi_dem_cell_layer(
+    url_template: str, zoom: int, c: sources.Box, rows: int, cols: int, crs_epsg: int, progress=None
+) -> np.ndarray:
+    """Fetch a single GSI DEM PNG tier for one cell, treating HTTP 404 as immediate fallthrough (no retry)."""
+    from PIL import Image
+    from pyproj import Transformer
+    from scipy import ndimage as ndi
+
+    to_3857 = Transformer.from_crs(crs_epsg, 3857, always_xy=True)
+    origin = 20037508.342789244
+    tile_px = 256
+    span = (2.0 * origin) / (2**zoom)
+    px_res = span / tile_px
+
+    xs = np.array([c.x0, c.x1, c.x0, c.x1])
+    ys = np.array([c.y0, c.y0, c.y1, c.y1])
+    mx, my = to_3857.transform(xs, ys)
+    row_min, row_max, col_min, col_max = _mercator_tile_bounds(float(mx.min()), float(my.min()), float(mx.max()), float(my.max()), zoom)
+    tiles = [(r, col) for r in range(row_min, row_max + 1) for col in range(col_min, col_max + 1)]
+
+    def fetch_tile(rc: tuple[int, int]):
+        r, col = rc
+        url = url_template.format(z=zoom, x=col, y=r)
+        try:
+            b = sources._with_retries(
+                lambda: sources._fetch_bytes(url, valid=lambda raw: raw[:4] == b"\x89PNG"),
+                f"GSI DEM tile z={zoom} x={col} y={r}",
+                tries=3,
+                log=progress,
+            )
+            return r, col, b
+        except sources.NoData as e:
+            if "HTTP 404" in str(e):
+                return r, col, None
+            raise
+
+    canvas = np.full(((row_max - row_min + 1) * tile_px, (col_max - col_min + 1) * tile_px), np.nan, "float32")
+    got_any = False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=JP_MAX_WORKERS) as pool:
+        for r, col, b in pool.map(fetch_tile, tiles):
+            if b is None:
+                continue
+            im = Image.open(io.BytesIO(b), formats=("PNG",)).convert("RGB")
+            elev = decode_gsi_png(np.asarray(im, dtype="uint8"))
+            rr, cc = (r - row_min) * tile_px, (col - col_min) * tile_px
+            canvas[rr : rr + tile_px, cc : cc + tile_px] = elev
+            got_any = True
+    if not got_any:
+        return np.full((rows, cols), np.nan, "float32")
+
+    gx = np.linspace(c.x0, c.x1, cols)
+    gy = np.linspace(c.y0, c.y1, rows)  # south-up
+    X, Y = np.meshgrid(gx, gy)
+    MX, MY = to_3857.transform(X, Y)
+    grid_x0 = -origin + col_min * span
+    grid_y1 = origin - row_min * span
+    src_col = np.clip((MX - grid_x0) / px_res - 0.5, 0, canvas.shape[1] - 1)
+    src_row = np.clip((grid_y1 - MY) / px_res - 0.5, 0, canvas.shape[0] - 1)
+    # Bilinear where valid; preserve NaN holes cleanly via nearest-neighbor check.
+    lin = ndi.map_coordinates(np.nan_to_num(canvas, nan=0.0), [src_row, src_col], order=1, mode="nearest").astype("float32")
+    nn_valid = ndi.map_coordinates(np.isfinite(canvas).astype("float32"), [src_row, src_col], order=0, mode="nearest") > 0.5
+    return np.where(nn_valid, lin, np.nan).astype("float32")
+
+
+def _fetch_jp_ortho(bounds: sources.Box, meters: float, crs_epsg: int, progress=None) -> np.ndarray:
+    """Fetch keyless GSI seamlessphoto XYZ tiles, warp to `crs_epsg`, and cache stitched 4 km cells."""
+    from PIL import Image
+    from pyproj import Transformer
+    from scipy import ndimage as ndi
+
+    zoom = 17 if meters <= 2 else 14
+    origin = 20037508.342789244
+    tile_px = 256
+    span = (2.0 * origin) / (2**zoom)
+    px_res = span / tile_px
+    to_3857 = Transformer.from_crs(crs_epsg, 3857, always_xy=True)
+
+    cells = list(bounds.grid_cells(sources.PHOTO_CELL * meters if meters > 2 else sources.PHOTO_CELL))
+    if progress:
+        progress(f"Orthophoto (GSI seamlessphoto): z={zoom}, {len(cells)} cells (EPSG:{crs_epsg})")
+
+    def good_tile(b):
+        im = Image.open(io.BytesIO(b), formats=("JPEG", "PNG"))
+        if im.size != (tile_px, tile_px):
+            return False
+        im.load()
+        return True
+
+    def fetch_tile(rc: tuple[int, int]):
+        r, col = rc
+        url = JP_PHOTO_URL.format(z=zoom, x=col, y=r)
+        b = sources._with_retries(
+            lambda: sources._fetch_bytes(url, valid=good_tile),
+            f"GSI photo tile z={zoom} x={col} y={r}",
+            tries=4,
+            log=progress,
+        )
+        return r, col, b
+
+    out = np.zeros((round(bounds.high / meters), round(bounds.width / meters), 3), "uint8")
+    for i, c in enumerate(cells):
+        an, al = round(c.width / meters), round(c.high / meters)
+        cache_file = sources.CACHE / f"{sources._cache_key('jp-ortho', [c.x0, c.y0, c.x1, c.y1, meters, zoom, crs_epsg], None)}.img"
+        if cache_file.exists():
+            im = Image.open(io.BytesIO(cache_file.read_bytes()), formats=("JPEG", "PNG")).convert("RGB")
+            if im.size == (an, al):
+                f, k = round((c.y0 - bounds.y0) / meters), round((c.x0 - bounds.x0) / meters)
+                out[f : f + al, k : k + an] = np.asarray(im, dtype="uint8")[::-1]
+                if progress:
+                    progress(f"Orthophoto (GSI), cell {i + 1} of {len(cells)} (cached)")
+                continue
+
+        xs = np.array([c.x0, c.x1, c.x0, c.x1])
+        ys = np.array([c.y0, c.y0, c.y1, c.y1])
+        mx, my = to_3857.transform(xs, ys)
+        row_min, row_max, col_min, col_max = _mercator_tile_bounds(float(mx.min()), float(my.min()), float(mx.max()), float(my.max()), zoom)
+        tiles = [(r, col) for r in range(row_min, row_max + 1) for col in range(col_min, col_max + 1)]
+        canvas = Image.new("RGB", ((col_max - col_min + 1) * tile_px, (row_max - row_min + 1) * tile_px))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=JP_MAX_WORKERS) as pool:
+            for r, col, b in pool.map(fetch_tile, tiles):
+                tile_im = Image.open(io.BytesIO(b), formats=("JPEG", "PNG")).convert("RGB")
+                canvas.paste(tile_im, ((col - col_min) * tile_px, (r - row_min) * tile_px))
+
+        canvas_arr = np.asarray(canvas, dtype="uint8")
+        gx = np.linspace(c.x0 + meters * 0.5, c.x1 - meters * 0.5, an)
+        gy = np.linspace(c.y1 - meters * 0.5, c.y0 + meters * 0.5, al)
+        X, Y = np.meshgrid(gx, gy)
+        MX, MY = to_3857.transform(X, Y)
+        grid_x0 = -origin + col_min * span
+        grid_y1 = origin - row_min * span
+        src_col = np.clip((MX - grid_x0) / px_res - 0.5, 0, canvas_arr.shape[1] - 1)
+        src_row = np.clip((grid_y1 - MY) / px_res - 0.5, 0, canvas_arr.shape[0] - 1)
+        warped = np.stack(
+            [ndi.map_coordinates(canvas_arr[..., ch], [src_row, src_col], order=1, mode="nearest") for ch in range(3)],
+            axis=2,
+        ).astype("uint8")
+
+        buf = io.BytesIO()
+        Image.fromarray(warped).save(buf, format="JPEG", quality=92)
+        sources.CACHE.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_suffix(".part")
+        tmp.write_bytes(buf.getvalue())
+        tmp.rename(cache_file)
+
+        f, k = round((c.y0 - bounds.y0) / meters), round((c.x0 - bounds.x0) / meters)
+        out[f : f + al, k : k + an] = warped[::-1]
+        if progress:
+            progress(f"Orthophoto (GSI), cell {i + 1} of {len(cells)} ({len(tiles)} tiles)")
+    return out
+
+
+class JapanProvider(Provider):
+    """Japan (dynamic UTM 51N-55N, default EPSG:32654) using keyless GSI XYZ tiles."""
+
+    code = "jp"
+    name = "Japan"
+    crs_epsg = 32654
+    lon_bounds = (122.9, 154.0)
+    lat_bounds = (24.0, 45.6)
+    attribution = "© OpenStreetMap contributors (ODbL) · © Geospatial Information Authority of Japan (GSI) · Overture Maps Foundation"
+
+    def __init__(self):
+        self.used_fallback_dem = False
+
+    def bind_track(self, lonlat) -> "JapanProvider":
+        arr = np.asarray(lonlat, dtype=float)
+        if len(arr):
+            mean_lon = float(arr[:, 0].mean())
+            zone = int((mean_lon + 180.0) // 6.0) + 1
+            self.crs_epsg = 32600 + zone
+        return self
+
+    def relief(self, bounds: sources.Box, step: float = 5.0, progress=None) -> np.ndarray:
+        out = np.full((round(bounds.high / step) + 1, round(bounds.width / step) + 1), np.nan, "float32")
+        cells = list(bounds.grid_cells(JP_RELIEF_CELL))
+        tiers = (
+            (JP_DEM5A_URL, 15, "dem5a_png"),
+            (JP_DEM5B_URL, 15, "dem5b_png"),
+            (JP_DEM10_URL, 14, "dem_png"),
+        )
+        for i, c in enumerate(cells):
+            rows = round(c.high / step) + 1
+            cols = round(c.width / step) + 1
+            cache_file = sources.CACHE / f"{sources._cache_key('jp-dem', [c.x0, c.y0, c.x1, c.y1, step, self.crs_epsg], None)}.npy"
+            if cache_file.exists():
+                q = np.load(cache_file).astype("float32")
+                if q.shape == (rows, cols):
+                    f, k = round((c.y0 - bounds.y0) / step), round((c.x0 - bounds.x0) / step)
+                    out[f : f + rows, k : k + cols] = q
+                    if progress:
+                        progress(f"Relief (GSI DEM), {i + 1} of {len(cells)} (cached)")
+                    continue
+
+            q = np.full((rows, cols), np.nan, "float32")
+            for url_tmpl, zoom, label in tiers:
+                if np.isfinite(q).all():
+                    break
+                try:
+                    layer_q = _fetch_gsi_dem_cell_layer(url_tmpl, zoom, c, rows, cols, self.crs_epsg, progress=progress)
+                    fill_mask = ~np.isfinite(q) & np.isfinite(layer_q)
+                    if fill_mask.any():
+                        q[fill_mask] = layer_q[fill_mask]
+                        if progress:
+                            progress(f"Relief (GSI {label}), cell {i + 1} of {len(cells)}: {100.0 * np.isfinite(q).mean():.0f}% covered")
+                except Exception as e:
+                    if progress:
+                        progress(f"GSI {label} unavailable ({sources._error_summary(e)}), trying next tier...")
+
+            if not np.isfinite(q).all():
+                self.used_fallback_dem = True
+                if "Elevation Tiles (AWS/Mapzen)" not in self.attribution:
+                    self.attribution += " · Elevation Tiles (AWS/Mapzen)"
+                fb = _fetch_terrarium_relief(c, step, progress=progress, crs_epsg=self.crs_epsg)
+                q = np.where(np.isfinite(q), q, fb)
+
+            sources.CACHE.mkdir(parents=True, exist_ok=True)
+            tmp = cache_file.with_suffix(".part.npy")
+            np.save(tmp, q)
+            tmp.rename(cache_file)
+            f, k = round((c.y0 - bounds.y0) / step), round((c.x0 - bounds.x0) / step)
+            out[f : f + rows, k : k + cols] = q
+        return sources.fill_holes(out, x0=bounds.x0, y0=bounds.y0, step=step)
+
+    def orthophoto(self, bounds: sources.Box, progress=None) -> np.ndarray:
+        return _fetch_jp_ortho(bounds, 1, self.crs_epsg, progress=progress)
+
+    def far_orthophoto(self, bounds: sources.Box, progress=None) -> np.ndarray:
+        return _fetch_jp_ortho(bounds, 10, self.crs_epsg, progress=progress)
+
+
 PROVIDERS: dict[str, type[Provider]] = {
     "pt": PortugalProvider,
     "ch": SwitzerlandProvider,
     "es": SpainProvider,
     "fr": FranceProvider,
+    "jp": JapanProvider,
 }
 
 
@@ -1291,10 +1546,10 @@ def _provider_area(provider: Provider) -> float:
 def detect_provider(lonlat, country: str | None = None) -> Provider:
     """Select the active country provider from an optional override or the ride's WGS84 track."""
     if country:
-        return get_provider(country)
+        return get_provider(country).bind_track(lonlat)
     scored = [(cls().fraction_inside(lonlat), _provider_area(cls()), cls) for cls in PROVIDERS.values()]
     # Highest fraction wins; on ties (e.g., Portugal inside Spain's bbox), prefer the smaller/more specific boundary.
     scored.sort(key=lambda t: (-t[0], t[1]))
     if scored and scored[0][0] > 0.5:
-        return scored[0][2]()
-    raise sources.NoData("This area is not in a supported country (currently Spain, France, Portugal and Switzerland)")
+        return scored[0][2]().bind_track(lonlat)
+    raise sources.NoData("This area is not in a supported country (currently Spain, France, Portugal, Switzerland and Japan)")

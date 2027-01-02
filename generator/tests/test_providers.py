@@ -50,7 +50,7 @@ def test_detect_provider_spain_france_override_and_unsupported():
     with pytest.raises(F.NoData, match="not in a supported country"):
         P.detect_provider([(2.35, 48.85), (15.0, 60.0)])  # half outside
     with pytest.raises(F.NoData, match="not in a supported country"):
-        P.detect_provider([(139.7, 35.6), (139.8, 35.7)])  # Tokyo
+        P.detect_provider([(151.2, -33.86), (151.3, -33.85)])  # Sydney (unsupported)
     with pytest.raises(F.NoData, match="Unsupported country"):
         P.get_provider("zz")
 
@@ -615,3 +615,103 @@ def test_switzerland_house_heights_dsm_minus_dtm_and_nodata_fallback(tmp_path, m
     monkeypatch.setattr(P, "_fetch_swisstopo_stac_tiles", lambda col, bounds, cache_dir: [] if col == P.CH_SURFACE3D_COLLECTION else [dtm])
     with pytest.raises(F.NoData, match="swissSURFACE3D"):
         ch.house_heights(F.Box(2_600_000, 1_200_000, 2_600_100, 1_200_100), step=10.0)
+
+
+@pytest.mark.parametrize(
+    "lon,lat,expected_epsg",
+    [
+        (139.692, 35.690, 32654),  # Tokyo
+        (135.768, 35.012, 32653),  # Kyoto
+        (135.502, 34.694, 32653),  # Osaka
+        (135.168, 34.230, 32653),  # Wakayama
+        (130.402, 33.590, 32652),  # Fukuoka
+        (141.354, 43.062, 32654),  # Sapporo
+        (145.580, 43.330, 32655),  # Eastern Hokkaido (Nemuro)
+    ],
+)
+def test_detect_provider_japan_dynamic_utm_epsg(lon, lat, expected_epsg):
+    p = P.detect_provider([(lon, lat)])
+    assert p.code == "jp"
+    assert p.crs_epsg == expected_epsg
+    # Explicit --country jp override also binds the dynamic UTM zone
+    p2 = P.detect_provider([(lon, lat)], country="jp")
+    assert p2.code == "jp" and p2.crs_epsg == expected_epsg
+
+
+def test_decode_gsi_png_values_and_nodata():
+    rgb = np.array(
+        [
+            [
+                [0, 0, 0],        # 0.0 m
+                [0, 0, 100],      # +1.0 m
+                [128, 0, 0],      # NoData (2**23) -> NaN
+                [255, 255, 156],  # -1.0 m (2**24 - 100)
+            ]
+        ],
+        dtype="uint8",
+    )
+    elev = P.decode_gsi_png(rgb)
+    assert elev[0, 0] == pytest.approx(0.0)
+    assert elev[0, 1] == pytest.approx(1.0)
+    assert np.isnan(elev[0, 2])
+    assert elev[0, 3] == pytest.approx(-1.0)
+
+
+def test_japan_relief_404_immediate_fallthrough_and_compositing(net):
+    from PIL import Image
+
+    def gsi_png(r, g, b):
+        buf = io.BytesIO()
+        Image.new("RGB", (256, 256), (r, g, b)).save(buf, "PNG")
+        return buf.getvalue()
+
+    def handle(u, p, d, n):
+        if "dem5a_png" in u:
+            return R(b"missing", status_code=404)
+        if "dem5b_png" in u:
+            # Return NoData tile (128, 0, 0) so dem_png must fill it
+            return R(gsi_png(128, 0, 0))
+        if "dem_png" in u:
+            return R(gsi_png(0, 19, 136))  # 5000 * 0.01 = 50.0 m
+        raise AssertionError(f"Unexpected URL: {u}")
+
+    net.plan["f"] = handle
+    jp = P.JapanProvider().bind_track([(139.692, 35.690)])
+    bounds = F.Box(380000, 3950000, 380200, 3950200)
+    logs = []
+    z = jp.relief(bounds, step=5.0, progress=logs.append)
+    assert z.shape == (41, 41)
+    assert np.allclose(z, 50.0, atol=0.1)
+    assert jp.used_fallback_dem is False
+    # Critical: HTTP 404 on dem5a_png must NOT sleep/retry
+    assert net.pauses == []
+    assert any("dem5a_png" in u for u, _, _ in net.requested)
+    assert any("dem5b_png" in u for u, _, _ in net.requested)
+    assert any("dem_png" in u for u, _, _ in net.requested)
+
+
+def test_japan_orthophoto_fetches_and_caches_cells(net):
+    from PIL import Image
+
+    def make_jpg():
+        buf = io.BytesIO()
+        Image.new("RGB", (256, 256), (85, 115, 75)).save(buf, "JPEG")
+        return buf.getvalue()
+
+    net.plan["f"] = lambda u, p, d, n: R(make_jpg())
+    jp = P.JapanProvider().bind_track([(135.768, 35.012)])  # Kyoto -> EPSG:32653
+    assert jp.crs_epsg == 32653
+    bounds = F.Box(570000, 3875000, 570256, 3875256)
+    logs = []
+    img = jp.orthophoto(bounds, progress=logs.append)
+    assert img.shape == (256, 256, 3)
+    assert len(list(F.CACHE.glob("*.img"))) == 1
+    assert any("seamlessphoto" in u for u, _, _ in net.requested)
+
+    # Second run hits the stitched cell cache with zero network requests.
+    net.requested.clear()
+    logs.clear()
+    img2 = jp.orthophoto(bounds, progress=logs.append)
+    assert img2.shape == (256, 256, 3)
+    assert net.requested == []
+    assert any("(cached)" in m for m in logs)

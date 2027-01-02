@@ -21,7 +21,7 @@ def main():
         q.add_argument("file", type=Path)
         q.add_argument("--trim", type=float, default=300)
         q.add_argument("--name", default="")
-        q.add_argument("--country", choices=sorted(providers.PROVIDERS), default=None, help="override auto-detected country (ch, es, fr, pt)")
+        q.add_argument("--country", choices=sorted(providers.PROVIDERS), default=None, help="override auto-detected country (ch, es, fr, jp, pt)")
         if n == "create":
             q.add_argument(
                 "--remove",
