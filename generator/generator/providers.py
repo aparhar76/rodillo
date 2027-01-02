@@ -63,6 +63,41 @@ PT_MDS_COLLECTION = "MDS-2m"
 PT_RELIEF_CELL = 4000
 PT_FAR_ORTHO_STEP = 5.0  # stay well inside DGT Ortos2025's 1:50,000 scale threshold before downsampling to 10 m/px
 
+CH_WMTS_BASE = "https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swissimage/default/current/2056"
+CH_WMTS_CAPS = "https://wmts.geo.admin.ch/EPSG/2056/1.0.0/WMTSCapabilities.xml"
+CH_WMS = "https://wms.geo.admin.ch/"
+CH_ORTHO_LAYER = "ch.swisstopo.swissimage"
+CH_STAC_BASE = "https://data.geo.admin.ch/api/stac/v1/collections"
+CH_ALTI3D_COLLECTION = "ch.swisstopo.swissalti3d"
+CH_SURFACE3D_COLLECTION = "ch.swisstopo.swisssurface3d-raster"
+CH_RELIEF_CELL = 4000
+
+# Simplified WGS84 boundary polygon for Switzerland + Liechtenstein (lon, lat),
+# separating Geneva / Jura / Valais cleanly from France (Chamonix, Annecy, Alsace).
+CH_POLYGON_COORDS: list[tuple[float, float]] = [
+    (5.95, 46.13),  # SW Geneva
+    (6.10, 46.46),  # Jura / Nyon
+    (6.48, 46.90),  # Neuchâtel Jura
+    (6.85, 47.42),  # Porrentruy / Ajoie
+    (7.59, 47.59),  # Basel
+    (8.58, 47.81),  # Schaffhausen
+    (9.56, 47.52),  # Lake Constance
+    (9.63, 47.27),  # Liechtenstein N
+    (9.62, 47.05),  # Liechtenstein S
+    (10.49, 46.85),  # Engadin / Samnaun
+    (10.49, 46.54),  # Val Müstair
+    (10.14, 46.17),  # Poschiavo
+    (9.42, 46.25),  # Bregaglia
+    (9.03, 45.82),  # Chiasso (Ticino S)
+    (8.38, 46.46),  # Nufenen / Valais
+    (7.65, 45.92),  # Zermatt / Matterhorn
+    (7.17, 45.87),  # Grand St. Bernard
+    (6.98, 46.02),  # NE of Chamonix
+    (6.80, 46.40),  # Lake Geneva S
+    (6.25, 46.13),  # S Geneva
+    (5.95, 46.13),
+]
+
 # Simplified WGS84 boundary polygon for Mainland Portugal (lon, lat), tracing the Spain-Portugal border accurately.
 PT_POLYGON_COORDS: list[tuple[float, float]] = [
     (-8.88, 41.87),  # Minho river mouth
@@ -820,14 +855,16 @@ def _mosaic_geotiffs_to_grid(tif_paths: list[Path], bounds: sources.Box, step: f
     return out
 
 
-def _fetch_terrarium_relief(bounds: sources.Box, step: float, progress=None, max_workers: int = 8) -> np.ndarray:
-    """Zero-config keyless DEM fallback using AWS/Mapzen Terrarium XYZ tiles warped from EPSG:3857 to EPSG:3763."""
+def _fetch_terrarium_relief(
+    bounds: sources.Box, step: float, progress=None, max_workers: int = 8, crs_epsg: int = 3763
+) -> np.ndarray:
+    """Zero-config keyless DEM fallback using AWS/Mapzen Terrarium XYZ tiles warped from EPSG:3857 to `crs_epsg`."""
     from PIL import Image
     from pyproj import Transformer
     from scipy import ndimage as ndi
 
-    to_3857 = Transformer.from_crs(3763, 3857, always_xy=True)
-    to_4326 = Transformer.from_crs(3763, 4326, always_xy=True)
+    to_3857 = Transformer.from_crs(crs_epsg, 3857, always_xy=True)
+    to_4326 = Transformer.from_crs(crs_epsg, 4326, always_xy=True)
     _, mid_lat = to_4326.transform((bounds.x0 + bounds.x1) / 2, (bounds.y0 + bounds.y1) / 2)
     zoom = min(15, _choose_pm_zoom(step, float(mid_lat)))
     origin = 20037508.342789244
@@ -851,7 +888,8 @@ def _fetch_terrarium_relief(bounds: sources.Box, step: float, progress=None, max
     for i, c in enumerate(cells):
         rows = round(c.high / step) + 1
         cols = round(c.width / step) + 1
-        cache_file = sources.CACHE / f"{sources._cache_key('pt-terrarium', [c.x0, c.y0, c.x1, c.y1, step, zoom], None)}.npy"
+        cache_key_name = "pt-terrarium" if crs_epsg == 3763 else f"terrarium-{crs_epsg}"
+        cache_file = sources.CACHE / f"{sources._cache_key(cache_key_name, [c.x0, c.y0, c.x1, c.y1, step, zoom], None)}.npy"
         if cache_file.exists():
             q = np.load(cache_file).astype("float32")
             if q.shape == (rows, cols):
@@ -985,8 +1023,252 @@ class PortugalProvider(Provider):
         return out[: round(bounds.high / step), : round(bounds.width / step)]
 
 
+def _select_swisstopo_cog_asset(assets: dict, prefer_gsd: float = 2.0) -> dict | None:
+    """Select the 2 m COG asset from a swisstopo STAC item (skipping 0.5 m COGs to avoid ~26 MB/tile downloads)."""
+    if not assets:
+        return None
+    for key, asset in assets.items():
+        href = str(asset.get("href") or "")
+        if not href:
+            continue
+        gsd = asset.get("eo:gsd")
+        low_key = key.lower()
+        low_href = href.lower()
+        if gsd == prefer_gsd or f"_{int(prefer_gsd)}_2056_" in low_href or f"_{int(prefer_gsd)}_2056_" in low_key:
+            return asset
+    return None
+
+
+def _fetch_swisstopo_stac_tiles(collection: str, bounds: sources.Box, cache_dir: Path, progress=None) -> list[Path]:
+    """Query the keyless swisstopo STAC API and cache 2 m EPSG:2056 GeoTIFF tiles locally."""
+    from pyproj import Transformer
+
+    to_4326 = Transformer.from_crs(2056, 4326, always_xy=True)
+    lons, lats = to_4326.transform([bounds.x0, bounds.x1, bounds.x0, bounds.x1], [bounds.y0, bounds.y0, bounds.y1, bounds.y1])
+    bbox_str = f"{min(lons):.6f},{min(lats):.6f},{max(lons):.6f},{max(lats):.6f}"
+    session = sources._session()
+
+    features: list[dict] = []
+    next_url: str | None = f"{CH_STAC_BASE}/{collection}/items?bbox={bbox_str}&limit=100"
+    seen_urls: set[str] = set()
+    for _ in range(50):
+        if not next_url or next_url in seen_urls:
+            break
+        seen_urls.add(next_url)
+        r = session.get(next_url, timeout=(20, 120))
+        if r.status_code != 200:
+            raise sources.NoData(f"swisstopo STAC request failed for {collection} (HTTP {r.status_code})")
+        payload = json.loads(r.content)
+        features.extend(payload.get("features") or [])
+        next_link = next((lnk for lnk in (payload.get("links") or []) if lnk.get("rel") == "next" and lnk.get("href")), None)
+        next_url = next_link["href"] if next_link else None
+
+    if not features:
+        return []
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    for i, feat in enumerate(features):
+        asset = _select_swisstopo_cog_asset(feat.get("assets") or {}, prefer_gsd=2.0)
+        if not asset or not asset.get("href"):
+            continue
+        href = asset["href"]
+        fid = str(feat.get("id") or hashlib.sha1(href.encode()).hexdigest()[:12])
+        dest = cache_dir / f"{collection}-{fid}-2m.tif"
+        if not dest.exists():
+            b = sources._with_retries(
+                lambda: sources._fetch_bytes(href, valid=lambda raw: raw[:2] in (b"II", b"MM")),
+                f"swisstopo {collection} tile {i + 1}/{len(features)}",
+                tries=4,
+                log=progress,
+            )
+            tmp = dest.with_suffix(".part")
+            tmp.write_bytes(b)
+            tmp.rename(dest)
+        paths.append(dest)
+        if progress:
+            progress(f"swisstopo {collection}, tile {i + 1} of {len(features)}")
+    return paths
+
+
+def _ch_ortho_cell_cache_file(c: sources.Box, meters: float) -> Path:
+    an, al = round(c.width / meters), round(c.high / meters)
+    p = dict(
+        SERVICE="WMS",
+        VERSION="1.3.0",
+        REQUEST="GetMap",
+        LAYERS=CH_ORTHO_LAYER,
+        STYLES="",
+        CRS="EPSG:2056",
+        BBOX=f"{c.x0:.1f},{c.y0:.1f},{c.x1:.1f},{c.y1:.1f}",
+        WIDTH=an,
+        HEIGHT=al,
+        FORMAT="image/jpeg",
+    )
+    return sources.CACHE / f"{sources._cache_key(CH_WMS, p, None)}.img"
+
+
+def _fetch_ch_wmts_orthophoto(bounds: sources.Box, meters: float, progress=None, max_workers: int = 8) -> np.ndarray:
+    """Fetch keyless swisstopo SWISSIMAGE WMTS tiles (EPSG:2056, Time=current) and cache stitched 4 km cells."""
+    from PIL import Image
+
+    cap_xml, _ = sources._with_retries(
+        lambda: sources._download_cached(CH_WMTS_CAPS, extension="xml", delay=0.0),
+        "the swisstopo WMTS capabilities",
+        tries=3,
+        log=progress,
+    )
+    matrix = sources._select_wmts_matrix(sources._parse_wmts_matrix_set(cap_xml, "2056"), meters)
+    tw, th, res = matrix["tile_w"], matrix["tile_h"], matrix["res"]
+    ox, oy = matrix["origin_x"], matrix["origin_y"]
+    span_x, span_y = tw * res, th * res
+
+    cells = list(bounds.grid_cells(sources.PHOTO_CELL * meters if meters > 2 else sources.PHOTO_CELL))
+    if progress:
+        progress(f"Orthophoto (swisstopo WMTS): matrix {matrix['id']} ({res:.2f} m/px), {len(cells)} cells")
+
+    def good_tile(b, size=(tw, th)):
+        im = Image.open(io.BytesIO(b), formats=("JPEG", "PNG"))
+        if im.size != size:
+            return False
+        im.load()
+        return True
+
+    def fetch_one(rc: tuple[int, int]):
+        r, col = rc
+        # Always include Time=current (`default/current/2056/...`) and {col}/{row} order.
+        url = f"{CH_WMTS_BASE}/{matrix['id']}/{col}/{r}.jpeg"
+        b = sources._with_retries(
+            lambda: sources._fetch_bytes(url, valid=good_tile),
+            f"SWISSIMAGE tile z={matrix['id']} c={col} r={r}",
+            tries=4,
+            log=progress,
+        )
+        return r, col, b
+
+    out = np.zeros((round(bounds.high / meters), round(bounds.width / meters), 3), "uint8")
+    for i, c in enumerate(cells):
+        an, al = round(c.width / meters), round(c.high / meters)
+        cache_file = _ch_ortho_cell_cache_file(c, meters)
+        if cache_file.exists():
+            im = Image.open(io.BytesIO(cache_file.read_bytes()), formats=("JPEG", "PNG")).convert("RGB")
+            if im.size == (an, al):
+                f, k = round((c.y0 - bounds.y0) / meters), round((c.x0 - bounds.x0) / meters)
+                out[f : f + al, k : k + an] = np.asarray(im, dtype="uint8")[::-1]
+                if progress:
+                    progress(f"Orthophoto (swisstopo WMTS), cell {i + 1} of {len(cells)} (cached)")
+                continue
+
+        row_min, row_max, col_min, col_max = sources._wmts_tile_range(c, matrix)
+        tiles = [(r, col) for r in range(row_min, row_max + 1) for col in range(col_min, col_max + 1)]
+        canvas = Image.new("RGB", ((col_max - col_min + 1) * tw, (row_max - row_min + 1) * th))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for r, col, b in pool.map(fetch_one, tiles):
+                tile_im = Image.open(io.BytesIO(b), formats=("JPEG", "PNG")).convert("RGB")
+                canvas.paste(tile_im, ((col - col_min) * tw, (r - row_min) * th))
+
+        grid_x0 = ox + col_min * span_x
+        grid_y1 = oy - row_min * span_y
+        crop_box = (
+            (c.x0 - grid_x0) / res,
+            (grid_y1 - c.y1) / res,
+            (c.x1 - grid_x0) / res,
+            (grid_y1 - c.y0) / res,
+        )
+        cell_im = canvas.crop(crop_box).resize((an, al), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        cell_im.save(buf, format="JPEG", quality=92)
+        sources.CACHE.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_suffix(".part")
+        tmp.write_bytes(buf.getvalue())
+        tmp.rename(cache_file)
+
+        f, k = round((c.y0 - bounds.y0) / meters), round((c.x0 - bounds.x0) / meters)
+        out[f : f + al, k : k + an] = np.asarray(cell_im, dtype="uint8")[::-1]
+        if progress:
+            progress(f"Orthophoto (swisstopo WMTS), cell {i + 1} of {len(cells)} ({len(tiles)} tiles)")
+
+    return out
+
+
+class SwitzerlandProvider(Provider):
+    """Switzerland & Liechtenstein (EPSG:2056) using keyless swisstopo OGD services."""
+
+    code = "ch"
+    name = "Switzerland"
+    crs_epsg = 2056
+    lon_bounds = (5.95, 10.50)
+    lat_bounds = (45.80, 47.82)
+    polygon_coords = CH_POLYGON_COORDS
+    attribution = "© OpenStreetMap contributors (ODbL) · © swisstopo (OGD) · Overture Maps Foundation"
+
+    def __init__(self):
+        self.used_fallback_dem = False
+
+    def relief(self, bounds: sources.Box, step: float = 5.0, progress=None) -> np.ndarray:
+        cache_dir = sources.CACHE / "ch_alti3d"
+        z = np.full((round(bounds.high / step) + 1, round(bounds.width / step) + 1), np.nan, "float32")
+        try:
+            tif_paths = _fetch_swisstopo_stac_tiles(CH_ALTI3D_COLLECTION, bounds, cache_dir, progress=progress)
+            if tif_paths:
+                z = _mosaic_geotiffs_to_grid(tif_paths, bounds, step)
+        except Exception as e:
+            if progress:
+                progress(f"swissALTI3D unavailable ({sources._error_summary(e)}); falling back to Terrarium DEM...")
+
+        if not np.isfinite(z).all():
+            self.used_fallback_dem = True
+            if "Elevation Tiles (AWS/Mapzen)" not in self.attribution:
+                self.attribution += " · Elevation Tiles (AWS/Mapzen)"
+            if progress:
+                progress("Filling cross-border or missing swissALTI3D pixels with keyless Terrarium DEM fallback...")
+            fb = _fetch_terrarium_relief(bounds, step, progress=progress, crs_epsg=self.crs_epsg)
+            z = np.where(np.isfinite(z), z, fb)
+        return sources.fill_holes(z, x0=bounds.x0, y0=bounds.y0, step=step)
+
+    def orthophoto(self, bounds: sources.Box, progress=None, use_wmts: bool = True) -> np.ndarray:
+        if use_wmts:
+            try:
+                return _fetch_ch_wmts_orthophoto(bounds, 1, progress=progress)
+            except Exception as e:
+                if progress:
+                    progress(f"swisstopo WMTS unavailable ({sources._error_summary(e)}), falling back to WMS...")
+        return sources._fetch_map(
+            CH_WMS, CH_ORTHO_LAYER, bounds, 1, "image/jpeg", "the orthophoto", progress=progress, crs=f"EPSG:{self.crs_epsg}"
+        )
+
+    def far_orthophoto(self, bounds: sources.Box, progress=None, use_wmts: bool = True) -> np.ndarray:
+        if use_wmts:
+            try:
+                return _fetch_ch_wmts_orthophoto(bounds, 10, progress=progress)
+            except Exception as e:
+                if progress:
+                    progress(f"swisstopo WMTS unavailable ({sources._error_summary(e)}), falling back to WMS...")
+        return sources._fetch_map(
+            CH_WMS, CH_ORTHO_LAYER, bounds, 10, "image/jpeg", "the orthophoto", progress=progress, crs=f"EPSG:{self.crs_epsg}"
+        )
+
+    def house_heights(self, bounds: sources.Box, step: float = 2.5, kind: str = "buildings") -> np.ndarray:
+        try:
+            dtm_paths = _fetch_swisstopo_stac_tiles(CH_ALTI3D_COLLECTION, bounds, sources.CACHE / "ch_alti3d")
+            dsm_paths = _fetch_swisstopo_stac_tiles(CH_SURFACE3D_COLLECTION, bounds, sources.CACHE / "ch_surface3d")
+        except Exception as e:
+            raise sources.NoData(f"swissSURFACE3D Raster unavailable ({sources._error_summary(e)})") from e
+        if not dtm_paths or not dsm_paths:
+            raise sources.NoData("swissSURFACE3D Raster 2 m heights are not available for this area")
+        dtm = _mosaic_geotiffs_to_grid(dtm_paths, bounds, step)
+        dsm = _mosaic_geotiffs_to_grid(dsm_paths, bounds, step)
+        diff = np.maximum(0.0, dsm - dtm)
+        valid = np.isfinite(diff) & (diff < 250.0)
+        if not valid.any():
+            raise sources.NoData("swissSURFACE3D Raster height model is empty for this area")
+        out = np.where(valid, diff, 0.0).astype("float32")
+        return out[: round(bounds.high / step), : round(bounds.width / step)]
+
+
 PROVIDERS: dict[str, type[Provider]] = {
     "pt": PortugalProvider,
+    "ch": SwitzerlandProvider,
     "es": SpainProvider,
     "fr": FranceProvider,
 }
@@ -1015,4 +1297,4 @@ def detect_provider(lonlat, country: str | None = None) -> Provider:
     scored.sort(key=lambda t: (-t[0], t[1]))
     if scored and scored[0][0] > 0.5:
         return scored[0][2]()
-    raise sources.NoData("This area is not in a supported country (currently Spain, France and Portugal)")
+    raise sources.NoData("This area is not in a supported country (currently Spain, France, Portugal and Switzerland)")

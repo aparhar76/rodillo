@@ -532,8 +532,9 @@ def _parse_wmts_matrix_set(xml_bytes: bytes, tms_id: str = PNOA_WMTS_TMS) -> lis
                 continue
             fields = {strip(ch.tag): (ch.text or "").strip() for ch in tm}
             tl = [float(v) for v in fields["TopLeftCorner"].split()]
-            # Spain in EPSG:25830 has easting < 1.2M and northing ~3.9M-5.0M; handle either axis order.
-            ox, oy = (tl[1], tl[0]) if tl[0] > 2_000_000 and tl[1] < 2_000_000 else (tl[0], tl[1])
+            # Spain in EPSG:25830 has easting < 1.2M and northing ~3.9M-5.0M; handle either axis order
+            # without swapping LV95 (EPSG:2056), where easting is ~2.4M-2.8M and northing ~1.0M-1.3M.
+            ox, oy = (tl[1], tl[0]) if tl[0] > 3_500_000 and tl[1] < 2_000_000 else (tl[0], tl[1])
             scale = float(fields["ScaleDenominator"])
             tw, th = int(fields["TileWidth"]), int(fields["TileHeight"])
             res = scale * 0.00028  # OGC WMTS standard pixel size in meters

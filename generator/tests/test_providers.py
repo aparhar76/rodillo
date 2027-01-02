@@ -437,3 +437,181 @@ def test_dgt_stac_empty_logs_diagnostic_message(tmp_path, monkeypatch):
     paths = P._fetch_dgt_stac_tiles("MDT-2m", F.Box(0, 0, 100, 100), 3763, tmp_path / "pt_mdt", progress=logs.append)
     assert paths == []
     assert any("returned 0 tiles for MDT-2m" in m for m in logs)
+
+
+@pytest.mark.parametrize(
+    "lon,lat,expected",
+    [
+        # Switzerland & Liechtenstein
+        (8.541, 47.377, "ch"),  # Zurich
+        (7.447, 46.948, "ch"),  # Bern
+        (6.143, 46.204, "ch"),  # Geneva
+        (7.863, 46.686, "ch"),  # Interlaken
+        (8.594, 46.635, "ch"),  # Andermatt (Gotthard/Furka/Susten)
+        (9.835, 46.491, "ch"),  # St. Moritz
+        (9.521, 47.141, "ch"),  # Vaduz (Liechtenstein)
+        # French border cities
+        (6.869, 45.924, "fr"),  # Chamonix
+        (6.129, 45.899, "fr"),  # Annecy
+        (7.358, 48.079, "fr"),  # Colmar (Alsace)
+        (4.836, 45.764, "fr"),  # Lyon
+    ],
+)
+def test_detect_provider_switzerland_vs_france(lon, lat, expected):
+    assert P.detect_provider([(lon, lat)]).code == expected
+
+
+def test_switzerland_override_and_epsg_2056_roundtrip():
+    assert P.detect_provider([(6.869, 45.924)], country="ch").code == "ch"
+    ch = P.SwitzerlandProvider()
+    lonlat = np.array([[8.541, 47.377], [6.143, 46.204], [8.594, 46.635]])
+    xy = ch.to_projected(lonlat)
+    assert xy.shape == (3, 2)
+    # LV95 bounds: easting ~2.48M..2.84M, northing ~1.07M..1.30M
+    assert np.all((xy[:, 0] > 2_450_000) & (xy[:, 0] < 2_860_000))
+    assert np.all((xy[:, 1] > 1_050_000) & (xy[:, 1] < 1_320_000))
+    lon2, lat2 = ch.to_wgs84(xy)
+    assert np.allclose(lon2, lonlat[:, 0], atol=1e-5)
+    assert np.allclose(lat2, lonlat[:, 1], atol=1e-5)
+
+
+def test_swisstopo_stac_pagination_and_2m_cog_selection(tmp_path, monkeypatch):
+    import tifffile
+
+    monkeypatch.setattr(F, "CACHE", tmp_path)
+    raw = np.full((10, 10), 1450.0, dtype="float32")
+    tif_buf = io.BytesIO()
+    tifffile.imwrite(
+        tif_buf,
+        raw,
+        extratags=[
+            (33550, "d", 3, (10.0, 10.0, 0.0), True),
+            (33922, "d", 6, (0.0, 0.0, 0.0, 2_600_000.0, 1_200_100.0, 0.0), True),
+        ],
+    )
+    tif_bytes = tif_buf.getvalue()
+
+    requested_urls = []
+
+    class FakeResp:
+        def __init__(self, content, status_code=200):
+            self.content = content if isinstance(content, bytes) else content.encode("utf-8")
+            self.status_code = status_code
+
+    class FakeSession:
+        def get(self, url, timeout=None):
+            requested_urls.append(url)
+            if "page=2" in url:
+                return FakeResp(
+                    '{"features":[{"id":"t2","assets":{'
+                    '"hi":{"href":"https://data.geo.admin.ch/t2_0.5_2056_5728.tif","eo:gsd":0.5},'
+                    '"lo":{"href":"https://data.geo.admin.ch/t2_2_2056_5728.tif","eo:gsd":2.0}}}]}'
+                )
+            if url.startswith(P.CH_STAC_BASE):
+                return FakeResp(
+                    '{"features":[{"id":"t1","assets":{'
+                    '"hi":{"href":"https://data.geo.admin.ch/t1_0.5_2056_5728.tif","eo:gsd":0.5},'
+                    '"lo":{"href":"https://data.geo.admin.ch/t1_2_2056_5728.tif","eo:gsd":2.0}}}],'
+                    '"links":[{"rel":"next","href":"https://data.geo.admin.ch/api/stac/v1/collections/ch.swisstopo.swissalti3d/items?page=2"}]}'
+                )
+            return FakeResp(tif_bytes)
+
+    monkeypatch.setattr(F, "_session", lambda: FakeSession())
+    monkeypatch.setattr(F, "_request", lambda u, p, d: FakeResp(tif_bytes))
+
+    paths = P._fetch_swisstopo_stac_tiles(
+        P.CH_ALTI3D_COLLECTION, F.Box(2_600_000, 1_200_000, 2_600_100, 1_200_100), tmp_path / "ch_alti3d"
+    )
+    assert len(paths) == 2
+    assert all(p.exists() and p.name.endswith("-2m.tif") for p in paths)
+    # 0.5 m COGs must never be selected/downloaded
+    assert P._select_swisstopo_cog_asset({"hi": {"href": "x_0.5_2056_5728.tif", "eo:gsd": 0.5}}) is None
+
+
+def test_switzerland_wmts_orthophoto_time_current_and_cell_cache(net):
+    from PIL import Image
+
+    cap_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <Capabilities xmlns="http://www.opengis.net/wmts/1.0" xmlns:ows="http://www.opengis.net/ows/1.1">
+      <Contents>
+        <TileMatrixSet>
+          <ows:Identifier>2056</ows:Identifier>
+          <TileMatrix>
+            <ows:Identifier>20</ows:Identifier>
+            <ScaleDenominator>{1.0 / 0.00028:.6f}</ScaleDenominator>
+            <TopLeftCorner>2420000 1350000</TopLeftCorner>
+            <TileWidth>256</TileWidth>
+            <TileHeight>256</TileHeight>
+            <MatrixWidth>2000</MatrixWidth>
+            <MatrixHeight>2000</MatrixHeight>
+          </TileMatrix>
+        </TileMatrixSet>
+      </Contents>
+    </Capabilities>""".encode()
+
+    def make_tile():
+        b = io.BytesIO()
+        Image.new("RGB", (256, 256), (95, 130, 85)).save(b, "JPEG")
+        return b.getvalue()
+
+    def handle(u, p, d, n):
+        if u == P.CH_WMTS_CAPS:
+            return R(cap_xml)
+        assert "/default/current/2056/" in u
+        assert u.endswith(".jpeg")
+        return R(make_tile())
+
+    net.plan["f"] = handle
+    ch = P.SwitzerlandProvider()
+    bounds = F.Box(2_600_000, 1_200_000, 2_600_256, 1_200_256)
+    logs = []
+    img = ch.orthophoto(bounds, progress=logs.append, use_wmts=True)
+    assert img.shape == (256, 256, 3)
+    assert len(list(F.CACHE.glob("*.img"))) == 1
+    assert any("swisstopo WMTS" in m and "cell 1 of 1" in m for m in logs)
+
+    # Second run hits the stitched cell cache with zero network requests.
+    net.requested.clear()
+    logs.clear()
+    img2 = ch.orthophoto(bounds, progress=logs.append, use_wmts=True)
+    assert img2.shape == (256, 256, 3)
+    assert net.requested == []
+    assert any("(cached)" in m for m in logs)
+
+
+def test_switzerland_house_heights_dsm_minus_dtm_and_nodata_fallback(tmp_path, monkeypatch):
+    import tifffile
+
+    monkeypatch.setattr(F, "CACHE", tmp_path)
+
+    def make_tif(val):
+        buf = io.BytesIO()
+        raw = np.full((10, 10), val, dtype="float32")
+        tifffile.imwrite(
+            buf,
+            raw,
+            extratags=[
+                (33550, "d", 3, (10.0, 10.0, 0.0), True),
+                (33922, "d", 6, (0.0, 0.0, 0.0, 2_600_000.0, 1_200_100.0, 0.0), True),
+            ],
+        )
+        p = tmp_path / f"sample-{val}.tif"
+        p.write_bytes(buf.getvalue())
+        return p
+
+    dtm = make_tif(500.0)
+    dsm = make_tif(512.5)
+    monkeypatch.setattr(
+        P,
+        "_fetch_swisstopo_stac_tiles",
+        lambda col, bounds, cache_dir: [dtm] if col == P.CH_ALTI3D_COLLECTION else [dsm],
+    )
+    ch = P.SwitzerlandProvider()
+    h = ch.house_heights(F.Box(2_600_000, 1_200_000, 2_600_100, 1_200_100), step=10.0)
+    assert h.shape == (10, 10)
+    assert np.allclose(h, 12.5)
+
+    # Degrades cleanly to NoData when swissSURFACE3D has no 2 m asset.
+    monkeypatch.setattr(P, "_fetch_swisstopo_stac_tiles", lambda col, bounds, cache_dir: [] if col == P.CH_SURFACE3D_COLLECTION else [dtm])
+    with pytest.raises(F.NoData, match="swissSURFACE3D"):
+        ch.house_heights(F.Box(2_600_000, 1_200_000, 2_600_100, 1_200_100), step=10.0)
